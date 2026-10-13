@@ -24,7 +24,9 @@
 
 #ifndef NDEBUG
 #   define D3D12_DEBUG_LAYER_ENABLED
-#   define D3D12_DEBUG_LAYER_BREAK_ON_ERROR true
+#   ifndef D3D12_DEBUG_LAYER_BREAK_ON_ERROR
+#       define D3D12_DEBUG_LAYER_BREAK_ON_ERROR false
+#   endif
 #   define D3D12_DEBUG_LAYER_BREAK_ON_WARNING false
 #   define D3D12_DEBUG_LAYER_SUPRESS_SAMPLE_POSITIONS_ERROR // Supress error message that's been fixed in newer Agility SDK versions.
 //#   define D3D12_DEBUG_LAYER_GPU_BASED_VALIDATION_ENABLED
@@ -77,6 +79,8 @@ namespace plume {
         switch (format) {
         case RenderFormat::UNKNOWN:
             return DXGI_FORMAT_UNKNOWN;
+        case RenderFormat::R10G10B10A2_UNORM:
+            return DXGI_FORMAT_R10G10B10A2_UNORM;
         case RenderFormat::R32G32B32A32_TYPELESS:
             return DXGI_FORMAT_R32G32B32A32_TYPELESS;
         case RenderFormat::R32G32B32A32_FLOAT:
@@ -1365,23 +1369,39 @@ namespace plume {
         swapChainDesc.SampleDesc.Count = 1;
         swapChainDesc.Flags = swapChainFlags;
 
-        IDXGISwapChain1 *swapChain1;
+        IDXGISwapChain1 *swapChain1 = nullptr;
         IDXGIFactory4 *dxgiFactory = commandQueue->device->renderInterface->dxgiFactory;
         HRESULT res = dxgiFactory->CreateSwapChainForHwnd(commandQueue->d3d, desc.renderWindow, &swapChainDesc, nullptr, nullptr, &swapChain1);
         if (FAILED(res)) {
             fprintf(stderr, "CreateSwapChainForHwnd failed with error code 0x%lX.\n", res);
+            creationResult = res;
+            return;
+        }
+
+        creationResult = swapChain1->QueryInterface(IID_PPV_ARGS(&d3d));
+        swapChain1->Release();
+        if (FAILED(creationResult)) {
             return;
         }
 
         res = dxgiFactory->MakeWindowAssociation(desc.renderWindow, DXGI_MWA_NO_ALT_ENTER);
         if (FAILED(res)) {
             fprintf(stderr, "MakeWindowAssociation failed with error code 0x%lX.\n", res);
+            creationResult = res;
             return;
         }
 
-        d3d = static_cast<IDXGISwapChain3 *>(swapChain1);
-        d3d->SetMaximumFrameLatency(desc.maxFrameLatency);
+        if (desc.maxFrameLatency != 0) {
+            frameLatencyResult = d3d->SetMaximumFrameLatency(desc.maxFrameLatency);
+            if (FAILED(frameLatencyResult)) {
+                fprintf(stderr, "SetMaximumFrameLatency failed with error code 0x%lX.\n", frameLatencyResult);
+            }
+        }
         waitableObject = d3d->GetFrameLatencyWaitableObject();
+        if (waitableObject == nullptr) {
+            creationResult = E_HANDLE;
+            return;
+        }
 
         textures.resize(desc.textureCount);
 
@@ -1395,15 +1415,19 @@ namespace plume {
             textures[i].desc.flags = RenderTextureFlag::RENDER_TARGET;
         }
 
-        setTextures();
+        creationResult = setTexturesChecked();
     }
 
     D3D12SwapChain::~D3D12SwapChain() {
-        for (uint32_t i = 0; i < desc.textureCount; i++) {
-            if (textures[i].d3d != nullptr) {
-                textures[i].d3d->Release();
-                textures[i].d3d = nullptr;
+        for (D3D12Texture &texture : textures) {
+            if (texture.d3d != nullptr) {
+                texture.d3d->Release();
+                texture.d3d = nullptr;
             }
+        }
+
+        if (waitableObject != nullptr) {
+            CloseHandle(waitableObject);
         }
 
         if (d3d != nullptr) {
@@ -1485,26 +1509,54 @@ namespace plume {
     }
 
     bool D3D12SwapChain::resize() {
-        getWindowSize(width, height);
-
-        // Don't resize the swap chain at all if the window doesn't have a valid size.
-        if ((width == 0) || (height == 0)) {
-            return false;
+        const RenderResizeResult result = resizeChecked();
+        if (result.status == RenderResizeStatus::ZERO_AREA) {
+            // Upstream behavior: a zero-area window reports a zero size, so needsResize() stays false while minimized.
+            width = 0;
+            height = 0;
         }
 
-        for (uint32_t i = 0; i < desc.textureCount; i++) {
-            textures[i].d3d->Release();
-            textures[i].d3d = nullptr;
+        return result.status == RenderResizeStatus::RESIZED;
+    }
+
+    RenderResizeResult D3D12SwapChain::resizeChecked() {
+        if (FAILED(creationResult)) {
+            return { isDeviceLostResult(creationResult) ? RenderResizeStatus::DEVICE_LOST : RenderResizeStatus::FAILED, creationResult };
+        }
+
+        RECT rect = {};
+        if (!GetClientRect(desc.renderWindow, &rect)) {
+            return { RenderResizeStatus::FAILED, lastErrorToResult() };
+        }
+
+        if ((rect.right == rect.left) || (rect.bottom == rect.top)) {
+            return { RenderResizeStatus::ZERO_AREA, S_OK };
+        }
+
+        buffersReady = false;
+        for (D3D12Texture &texture : textures) {
+            if (texture.d3d != nullptr) {
+                texture.d3d->Release();
+                texture.d3d = nullptr;
+            }
         }
 
         HRESULT res = d3d->ResizeBuffers(0, 0, 0, DXGI_FORMAT_UNKNOWN, swapChainFlags);
+        // DXGI can retain the old buffers after failure, so reacquire them in either case.
+        const HRESULT bufferResult = setTexturesChecked(SUCCEEDED(res));
         if (FAILED(res)) {
             fprintf(stderr, "ResizeBuffers failed with error code 0x%lX.\n", res);
-            return false;
+        }
+        else {
+            res = bufferResult;
         }
 
-        setTextures();
-        return true;
+        if (isDeviceLostResult(res)) {
+            const HRESULT removedReason = commandQueue->device->d3d->GetDeviceRemovedReason();
+            return { RenderResizeStatus::DEVICE_LOST, FAILED(removedReason) ? removedReason : res };
+        }
+
+        return { SUCCEEDED(res) ? RenderResizeStatus::RESIZED : RenderResizeStatus::FAILED, res };
     }
 
     bool D3D12SwapChain::needsResize() const {
@@ -1530,23 +1582,53 @@ namespace plume {
     }
 
     void D3D12SwapChain::getWindowSize(uint32_t &dstWidth, uint32_t &dstHeight) const {
-        RECT rect;
+        RECT rect = {};
         GetClientRect(desc.renderWindow, &rect);
         dstWidth = rect.right - rect.left;
         dstHeight = rect.bottom - rect.top;
     }
 
     void D3D12SwapChain::setTextures() {
-        assert(desc.textureCount == textures.size());
+        setTexturesChecked();
+    }
 
+    HRESULT D3D12SwapChain::setTexturesChecked(bool resetState) {
+        buffersReady = false;
+        if ((d3d == nullptr) || textures.empty() || (desc.textureCount != textures.size())) {
+            return E_UNEXPECTED;
+        }
         for (uint32_t i = 0; i < desc.textureCount; i++) {
-            d3d->GetBuffer(i, IID_PPV_ARGS(&textures[i].d3d));
+            if (textures[i].d3d != nullptr) {
+                textures[i].d3d->Release();
+                textures[i].d3d = nullptr;
+            }
+        }
+        for (uint32_t i = 0; i < desc.textureCount; i++) {
+            const HRESULT res = d3d->GetBuffer(i, IID_PPV_ARGS(&textures[i].d3d));
+            if (FAILED(res)) {
+                for (D3D12Texture &texture : textures) {
+                    if (texture.d3d != nullptr) {
+                        texture.d3d->Release();
+                        texture.d3d = nullptr;
+                    }
+                }
+                return res;
+            }
+        }
 
+        const D3D12_RESOURCE_DESC bufferDesc = textures.front().d3d->GetDesc();
+        width = uint32_t(bufferDesc.Width);
+        height = bufferDesc.Height;
+        for (uint32_t i = 0; i < desc.textureCount; i++) {
             textures[i].desc.width = width;
             textures[i].desc.height = height;
-            textures[i].resourceStates = D3D12_RESOURCE_STATE_PRESENT;
-            textures[i].layout = RenderTextureLayout::PRESENT;
+            if (resetState) {
+                textures[i].resourceStates = D3D12_RESOURCE_STATE_PRESENT;
+                textures[i].layout = RenderTextureLayout::PRESENT;
+            }
         }
+        buffersReady = true;
+        return S_OK;
     }
 
     RenderTexture *D3D12SwapChain::getTexture(uint32_t textureIndex) {
@@ -1922,12 +2004,14 @@ namespace plume {
         }
 
         HRESULT res = queue->device->d3d->CreateCommandAllocator(commandListType, IID_PPV_ARGS(&commandAllocator));
+        creationResult = res;
         if (FAILED(res)) {
             fprintf(stderr, "CreateCommandAllocator failed with error code 0x%lX.\n", res);
             return;
         }
 
         res = queue->device->d3d->CreateCommandList(0, commandListType, commandAllocator, nullptr, IID_PPV_ARGS(&d3d));
+        creationResult = res;
         if (FAILED(res)) {
             fprintf(stderr, "CreateCommandList failed with error code 0x%lX.\n", res);
             return;
@@ -1941,7 +2025,7 @@ namespace plume {
         d3d->QueryInterface(IID_PPV_ARGS(&d3dV9));
 #   endif
 
-        d3d->Close();
+        creationResult = d3d->Close();
     }
 
     D3D12CommandList::~D3D12CommandList() {
@@ -2391,7 +2475,12 @@ namespace plume {
 
         const D3D12_TEXTURE_COPY_LOCATION copyDstLocation = toD3D12(dstLocation);
         const D3D12_TEXTURE_COPY_LOCATION copySrcLocation = toD3D12(srcLocation);
-        setSamplePositions(dstLocation.texture);
+        if (dstLocation.texture != nullptr) {
+            setSamplePositions(dstLocation.texture);
+        }
+        else {
+            resetSamplePositions();
+        }
         d3d->CopyTextureRegion(&copyDstLocation, dstX, dstY, dstZ, &copySrcLocation, (srcBox != nullptr) ? &copyBox : nullptr);
         resetSamplePositions();
     }
@@ -2665,12 +2754,18 @@ namespace plume {
         this->device = device;
 
         HRESULT res = device->d3d->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&d3d));
+        creationResult = res;
         if (FAILED(res)) {
             fprintf(stderr, "CreateFence failed with error code 0x%lX.\n", res);
             return;
         }
 
         fenceEvent = CreateEvent(nullptr, FALSE, FALSE, nullptr);
+        if (fenceEvent == nullptr) {
+            creationResult = lastErrorToResult();
+            fprintf(stderr, "CreateEvent failed with error code 0x%lX.\n", creationResult);
+            return;
+        }
         fenceValue = 1;
     }
 
@@ -3238,7 +3333,10 @@ namespace plume {
         psoDesc.pRootSignature = rootSignature->rootSignature;
         psoDesc.CS.pShaderBytecode = computeShader->d3d.data();
         psoDesc.CS.BytecodeLength = computeShader->d3d.size();
-        device->d3d->CreateComputePipelineState(&psoDesc, IID_PPV_ARGS(&d3d));
+        creationResult = device->d3d->CreateComputePipelineState(&psoDesc, IID_PPV_ARGS(&d3d));
+        if (FAILED(creationResult)) {
+            fprintf(stderr, "CreateComputePipelineState failed with error code 0x%lX.\n", creationResult);
+        }
     }
 
     D3D12ComputePipeline::~D3D12ComputePipeline() {
@@ -3384,7 +3482,10 @@ namespace plume {
 
         psoDesc.InputLayout = { inputElements.data(), UINT(inputElements.size()) };
 
-        device->d3d->CreateGraphicsPipelineState(&psoDesc, IID_PPV_ARGS(&d3d));
+        creationResult = device->d3d->CreateGraphicsPipelineState(&psoDesc, IID_PPV_ARGS(&d3d));
+        if (FAILED(creationResult)) {
+            fprintf(stderr, "CreateGraphicsPipelineState failed with error code 0x%lX.\n", creationResult);
+        }
     }
 
     D3D12GraphicsPipeline::~D3D12GraphicsPipeline() {
@@ -3577,6 +3678,7 @@ namespace plume {
             assert(static_cast<const D3D12Pipeline *>(previousPipeline)->type == Type::Raytracing);
             const D3D12RaytracingPipeline *previousRaytracingPipeline = static_cast<const D3D12RaytracingPipeline *>(previousPipeline);
             HRESULT res = device->d3d->AddToStateObject(&pipelineDesc, previousRaytracingPipeline->stateObject, IID_PPV_ARGS(&stateObject));
+            creationResult = res;
             if (FAILED(res)) {
                 fprintf(stderr, "AddToStateObject failed with error code 0x%lX.\n", res);
                 return;
@@ -3584,6 +3686,7 @@ namespace plume {
         }
         else {
             HRESULT res = device->d3d->CreateStateObject(&pipelineDesc, IID_PPV_ARGS(&stateObject));
+            creationResult = res;
             if (FAILED(res)) {
                 fprintf(stderr, "CreateStateObject failed with error code 0x%lX.\n", res);
                 return;
@@ -3591,6 +3694,7 @@ namespace plume {
         }
 
         HRESULT res = stateObject->QueryInterface(IID_PPV_ARGS(&stateObjectProperties));
+        creationResult = res;
         if (FAILED(res)) {
             fprintf(stderr, "QueryInterface failed with error code 0x%lX.\n", res);
             return;
@@ -4033,7 +4137,7 @@ namespace plume {
             newFilter.DenyList.pIDList = denyIds;
             infoQueue->PushStorageFilter(&newFilter);
 
-            infoQueue->SetBreakOnSeverity(D3D12_MESSAGE_SEVERITY_CORRUPTION, true);
+            infoQueue->SetBreakOnSeverity(D3D12_MESSAGE_SEVERITY_CORRUPTION, D3D12_DEBUG_LAYER_BREAK_ON_ERROR);
             infoQueue->SetBreakOnSeverity(D3D12_MESSAGE_SEVERITY_ERROR, D3D12_DEBUG_LAYER_BREAK_ON_ERROR);
             infoQueue->SetBreakOnSeverity(D3D12_MESSAGE_SEVERITY_WARNING, D3D12_DEBUG_LAYER_BREAK_ON_WARNING);
         }

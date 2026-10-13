@@ -200,6 +200,8 @@ namespace plume {
                     return RenderFormat::R32G32_SINT;
                 case MTL::PixelFormatRGBA8Unorm:
                     return RenderFormat::R8G8B8A8_UNORM;
+                case MTL::PixelFormatRGB10A2Unorm:
+                    return RenderFormat::R10G10B10A2_UNORM;
                 case MTL::PixelFormatRGBA8Uint:
                     return RenderFormat::R8G8B8A8_UINT;
                 case MTL::PixelFormatRGBA8Snorm:
@@ -335,6 +337,8 @@ namespace plume {
                 return MTL::PixelFormatRGBA8Unorm;
             case RenderFormat::R8G8B8A8_UNORM:
                 return MTL::PixelFormatRGBA8Unorm;
+            case RenderFormat::R10G10B10A2_UNORM:
+                return MTL::PixelFormatRGB10A2Unorm;
             case RenderFormat::R8G8B8A8_UINT:
                 return MTL::PixelFormatRGBA8Uint;
             case RenderFormat::R8G8B8A8_SNORM:
@@ -484,6 +488,8 @@ namespace plume {
                 return MTL::VertexFormatInt2;
             case RenderFormat::R8G8B8A8_UNORM:
                 return MTL::VertexFormatUChar4Normalized;
+            case RenderFormat::R10G10B10A2_UNORM:
+                return MTL::VertexFormatUInt1010102Normalized;
             case RenderFormat::B8G8R8A8_UNORM:
                 return MTL::VertexFormatUChar4Normalized_BGRA;
             case RenderFormat::R8G8B8A8_UINT:

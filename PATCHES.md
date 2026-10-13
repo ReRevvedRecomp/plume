@@ -2,9 +2,8 @@
 
 Changes on top of upstream renderbag/plume (base e48a55be0cff0f1e82b25cd0ab68be37357ee0f9)
 for callers that need bounded waits and observable submit/present outcomes. Every
-existing signature is unchanged and the APIs below are additions. Existing behavior is
-unchanged on success paths; the only deviations are two D3D12 failure paths of the legacy
-`executeCommandLists` (see below). LICENSE is untouched.
+existing signature is unchanged and the APIs below are additions. The D3D12 safety
+changes and failure behavior are listed below. LICENSE is untouched.
 
 ## Result types (`plume_render_interface_types.h`)
 
@@ -85,3 +84,71 @@ Timeouts are in nanoseconds; `UINT64_MAX` waits indefinitely.
     and the ignored `vkWaitForPresentKHR` result.
 
 The Metal changes are not compiled on Windows.
+
+## D3D12 construction and copy safety
+
+- `D3D12SwapChain`, `D3D12CommandList`, `D3D12CommandFence`, and `D3D12Pipeline`
+  add `isValid()` and `getCreationResult()` (HRESULT). These are backend-specific
+  methods in `plume_d3d12.h`; factories still return the existing interface types
+  and retain ownership behavior. Callers using D3D12 can cast to the corresponding
+  backend type and check validity before using the object. These checks describe
+  construction, not later device loss; swapchain validity also requires acquired
+  buffers. Failed objects remain safe to destroy.
+- Swapchain destruction iterates the actual texture vector, including partial
+  construction, and closes the frame-latency handle. The temporary swapchain COM
+  reference is released after querying `IDXGISwapChain3`, including failure paths.
+  Window association, interface query, waitable-handle acquisition, and `GetBuffer`
+  failures are observable through the construction result.
+- `maxFrameLatency == 0` retains DXGI's default without calling
+  `SetMaximumFrameLatency(0)`. A nonzero request that fails is printed and recorded
+  in `getFrameLatencyResult()`; construction continues as upstream did, keeping
+  DXGI's current latency.
+- Compute and graphics PSO creation HRESULTs are recorded and failures printed.
+  Raytracing creation, extension, and properties-query results are recorded too.
+  Command-list creation includes allocator creation and the initial `Close`;
+  fence creation includes the event handle, with Win32 errors converted to HRESULT.
+- Texture-to-buffer `copyTextureRegion` skips destination sample-position setup
+  when the destination has no texture and resets any previously active positions.
+  Buffer-to-texture and texture-to-texture copies keep their existing setup.
+
+## D3D12 checked resize
+
+- `D3D12SwapChain::resizeChecked()` returns `RenderResizeResult`, containing
+  `RenderResizeStatus` (`RESIZED`, `ZERO_AREA`, `DEVICE_LOST`, `FAILED`) and a native
+  HRESULT. The result types live in `plume_render_interface_types.h`; the method
+  is D3D12-specific. Legacy `resize()` returns true only for `RESIZED`.
+- A zero client area returns `ZERO_AREA` without releasing buffers or changing
+  their dimensions. Legacy `resize()` then sets the width and height to zero as
+  upstream did, so `needsResize()` stays false while minimized. A client-area
+  query failure returns `FAILED`.
+- Both successful and failed `ResizeBuffers` calls reacquire available buffers.
+  A failed resize still reports its original failure even when recovery succeeds.
+  `isValid()` reports whether usable buffers remain; if reacquisition fails, all
+  partially acquired references are released. Dimensions come from acquired
+  buffers and are retained until a complete acquisition succeeds.
+  Recovery of old buffers preserves their tracked resource states and layouts;
+  this assumes callers resize only after draining, with the buffers in PRESENT.
+  Swapchain state is single-owner: do not call `isValid()` concurrently with a
+  resize.
+- `setTexturesChecked(bool resetState = true)` returns the buffer-acquisition
+  HRESULT; passing false preserves tracked states when recovering old buffers.
+  The existing `setTextures()` signature remains and discards that result.
+- Neither resize entry point waits internally. Before resizing or destroying a
+  swapchain, callers must stop new submissions/presents and drain all GPU work
+  referencing its buffers, including queued Present work. Signal a marker fence
+  on the presentation queue after the last `Present`, then wait for it to complete;
+  a rendering fence signaled before `Present` is insufficient. Drain other queues
+  that reference the buffers and release external buffer references before resize.
+  The frame-latency waitable object is not a GPU/present drain fence.
+
+## Packed color format and debug layer
+
+- Appends `RenderFormat::R10G10B10A2_UNORM` without renumbering existing formats
+  (`MAX` increases). Its size is four bytes and its block width is one texel.
+  Mappings are `DXGI_FORMAT_R10G10B10A2_UNORM`,
+  `VK_FORMAT_A2B10G10R10_UNORM_PACK32`, and `MTL::PixelFormatRGB10A2Unorm`.
+  Metal also maps back to the shared format and uses
+  `MTL::VertexFormatUInt1010102Normalized` for vertex input.
+- Debug builds still enable the D3D12 debug layer, but error and corruption breaks
+  default to disabled. Compile Plume with `D3D12_DEBUG_LAYER_BREAK_ON_ERROR=1` to
+  opt in to both; diagnostic messages remain enabled without a debugger.

@@ -166,6 +166,7 @@ namespace plume {
         BC7_TYPELESS,
         BC7_UNORM,
         BC7_UNORM_SRGB,
+        R10G10B10A2_UNORM,
         MAX
     };
 
@@ -189,6 +190,18 @@ namespace plume {
         DIRECT,
         COMPUTE,
         COPY
+    };
+
+    enum class RenderResizeStatus {
+        RESIZED,
+        ZERO_AREA,
+        DEVICE_LOST,
+        FAILED
+    };
+
+    struct RenderResizeResult {
+        RenderResizeStatus status = RenderResizeStatus::FAILED;
+        int32_t nativeCode = 0;
     };
 
     // Outcome of a wait with a timeout. Timeouts are expressed in nanoseconds and UINT64_MAX waits indefinitely.
@@ -559,6 +572,8 @@ namespace plume {
 
     constexpr uint32_t RenderFormatSize(RenderFormat format) {
         switch (format) {
+        case RenderFormat::R10G10B10A2_UNORM:
+            return 4;
         case RenderFormat::R32G32B32A32_TYPELESS:
         case RenderFormat::R32G32B32A32_FLOAT:
         case RenderFormat::R32G32B32A32_UINT:
@@ -646,6 +661,8 @@ namespace plume {
 
     constexpr uint32_t RenderFormatBlockWidth(RenderFormat format) {
         switch (format) {
+        case RenderFormat::R10G10B10A2_UNORM:
+            return 1;
         case RenderFormat::R32G32B32A32_TYPELESS:
         case RenderFormat::R32G32B32A32_FLOAT:
         case RenderFormat::R32G32B32A32_UINT:

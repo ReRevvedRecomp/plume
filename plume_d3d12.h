@@ -112,14 +112,23 @@ namespace plume {
         uint32_t refreshRate = 0;
         bool vsyncEnabled = true;
         UINT swapChainFlags = 0;
+        HRESULT creationResult = E_FAIL;
+        // Not fatal: upstream ignored SetMaximumFrameLatency failures.
+        HRESULT frameLatencyResult = S_OK;
+        bool buffersReady = false;
 
         D3D12SwapChain(D3D12CommandQueue *commandQueue, const RenderSwapChainDesc &desc);
         ~D3D12SwapChain() override;
+        bool isValid() const { return SUCCEEDED(creationResult) && buffersReady; }
+        HRESULT getCreationResult() const { return creationResult; }
+        HRESULT getFrameLatencyResult() const { return frameLatencyResult; }
         bool present(uint32_t textureIndex, RenderCommandSemaphore **waitSemaphores, uint32_t waitSemaphoreCount) override;
         void wait() override;
         RenderPresentResult presentChecked(uint32_t textureIndex, RenderCommandSemaphore **waitSemaphores, uint32_t waitSemaphoreCount) override;
         RenderWaitResult wait(uint64_t timeoutNs) override;
         bool resize() override;
+        // Caller must drain all GPU work and queued presents before either resize entry point.
+        RenderResizeResult resizeChecked();
         bool needsResize() const override;
         void setVsyncEnabled(bool vsyncEnabled) override;
         bool isVsyncEnabled() const override;
@@ -133,6 +142,7 @@ namespace plume {
         uint32_t getRefreshRate() const override;
         void getWindowSize(uint32_t &dstWidth, uint32_t &dstHeight) const;
         void setTextures();
+        HRESULT setTexturesChecked(bool resetState = true);
     };
 
     struct D3D12Framebuffer : RenderFramebuffer {
@@ -187,9 +197,12 @@ namespace plume {
         D3D12_PRIMITIVE_TOPOLOGY activeTopology = D3D_PRIMITIVE_TOPOLOGY_UNDEFINED;
         uint32_t activeStencilRef = 0;
         bool activeSamplePositions = false;
+        HRESULT creationResult = E_FAIL;
 
         D3D12CommandList(D3D12CommandQueue *queue);
         ~D3D12CommandList() override;
+        bool isValid() const { return SUCCEEDED(creationResult); }
+        HRESULT getCreationResult() const { return creationResult; }
         void begin() override;
         void end() override;
         void barriers(RenderBarrierStages stages, const RenderBufferBarrier *bufferBarriers, uint32_t bufferBarriersCount, const RenderTextureBarrier *textureBarriers, uint32_t textureBarriersCount) override;
@@ -245,9 +258,12 @@ namespace plume {
         HANDLE fenceEvent = 0;
         UINT64 fenceValue = 0;
         std::atomic<HRESULT> submitResult{ S_OK }; // Failure of the last submission that was meant to signal this fence.
+        HRESULT creationResult = E_FAIL;
 
         D3D12CommandFence(D3D12Device *device);
         ~D3D12CommandFence() override;
+        bool isValid() const { return SUCCEEDED(creationResult); }
+        HRESULT getCreationResult() const { return creationResult; }
     };
 
     struct D3D12CommandSemaphore : RenderCommandSemaphore {
@@ -384,9 +400,12 @@ namespace plume {
 
         D3D12Device *device = nullptr;
         Type type = Type::Unknown;
+        HRESULT creationResult = E_FAIL;
 
         D3D12Pipeline(D3D12Device *device, Type type);
         virtual ~D3D12Pipeline() override;
+        bool isValid() const { return SUCCEEDED(creationResult); }
+        HRESULT getCreationResult() const { return creationResult; }
     };
 
     struct D3D12ComputePipeline : D3D12Pipeline {
