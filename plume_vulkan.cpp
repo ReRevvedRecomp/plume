@@ -2260,6 +2260,19 @@ namespace plume {
     }
 
     bool VulkanSwapChain::present(uint32_t textureIndex, RenderCommandSemaphore **waitSemaphores, uint32_t waitSemaphoreCount) {
+        const VkResult res = VkResult(presentChecked(textureIndex, waitSemaphores, waitSemaphoreCount).nativeCode);
+
+#if defined(__APPLE__)
+        // Under MoltenVK, VK_SUBOPTIMAL_KHR does not result in a valid state for rendering. We intentionally
+        // only check for this error during present to avoid having to synchronize manually against the semaphore
+        // signalled by vkAcquireNextImageKHR.
+        return res == VK_SUCCESS;
+#else
+        return (res == VK_SUCCESS) || (res == VK_SUBOPTIMAL_KHR);
+#endif
+    }
+
+    RenderPresentResult VulkanSwapChain::presentChecked(uint32_t textureIndex, RenderCommandSemaphore **waitSemaphores, uint32_t waitSemaphoreCount) {
         thread_local std::vector<VkSemaphore> waitSemaphoresVector;
         waitSemaphoresVector.clear();
         for (uint32_t i = 0; i < waitSemaphoreCount; i++) {
@@ -2292,27 +2305,57 @@ namespace plume {
             res = vkQueuePresentKHR(commandQueue->queue->vk, &presentInfo);
         }
 
-#if defined(__APPLE__)
-        // Under MoltenVK, VK_SUBOPTIMAL_KHR does not result in a valid state for rendering. We intentionally
-        // only check for this error during present to avoid having to synchronize manually against the semaphore
-        // signalled by vkAcquireNextImageKHR.
-        if (res != VK_SUCCESS) {
-#else
-        if ((res != VK_SUCCESS) && (res != VK_SUBOPTIMAL_KHR)) {
-#endif
-            return false;
+        RenderPresentResult result;
+        result.nativeCode = int32_t(res);
+        switch (res) {
+        case VK_SUCCESS:
+            result.status = RenderPresentStatus::PRESENTED;
+            break;
+        case VK_SUBOPTIMAL_KHR:
+        case VK_ERROR_OUT_OF_DATE_KHR:
+            result.status = RenderPresentStatus::OUT_OF_DATE_OR_SUBOPTIMAL;
+            break;
+        case VK_ERROR_DEVICE_LOST:
+            result.status = RenderPresentStatus::DEVICE_LOST;
+            break;
+        default:
+            result.status = RenderPresentStatus::FAILED;
+            break;
         }
 
-        return true;
+        return result;
     }
 
     void VulkanSwapChain::wait() {
+        constexpr uint64_t waitTimeout = 100000000;
+        wait(waitTimeout);
+    }
+
+    RenderWaitResult VulkanSwapChain::wait(uint64_t timeoutNs) {
         assert(desc.enablePresentWait && "Present wait should've been explicitly enabled during swap chain creation before using the wait function.");
 
+        RenderWaitResult result;
+        result.status = RenderWaitStatus::SIGNALED;
         if (currentPresentId >= desc.maxFrameLatency) {
-            constexpr uint64_t waitTimeout = 100000000;
-            vkWaitForPresentKHR(commandQueue->device->vk, vk, currentPresentId - (desc.maxFrameLatency - 1), waitTimeout);
+            const VkResult res = vkWaitForPresentKHR(commandQueue->device->vk, vk, currentPresentId - (desc.maxFrameLatency - 1), timeoutNs);
+            result.nativeCode = int32_t(res);
+            switch (res) {
+            case VK_SUCCESS:
+                result.status = RenderWaitStatus::SIGNALED;
+                break;
+            case VK_TIMEOUT:
+                result.status = RenderWaitStatus::TIMEOUT;
+                break;
+            case VK_ERROR_DEVICE_LOST:
+                result.status = RenderWaitStatus::DEVICE_LOST;
+                break;
+            default:
+                result.status = RenderWaitStatus::FAILED;
+                break;
+            }
         }
+
+        return result;
     }
 
     bool VulkanSwapChain::resize() {
@@ -3575,6 +3618,10 @@ namespace plume {
     }
 
     void VulkanCommandQueue::executeCommandLists(const RenderCommandList **commandLists, uint32_t commandListCount, RenderCommandSemaphore **waitSemaphores, uint32_t waitSemaphoreCount, RenderCommandSemaphore **signalSemaphores, uint32_t signalSemaphoreCount, RenderCommandFence *signalFence) {
+        executeCommandListsChecked(commandLists, commandListCount, waitSemaphores, waitSemaphoreCount, signalSemaphores, signalSemaphoreCount, signalFence);
+    }
+
+    RenderSubmitResult VulkanCommandQueue::executeCommandListsChecked(const RenderCommandList **commandLists, uint32_t commandListCount, RenderCommandSemaphore **waitSemaphores, uint32_t waitSemaphoreCount, RenderCommandSemaphore **signalSemaphores, uint32_t signalSemaphoreCount, RenderCommandFence *signalFence) {
         assert(commandLists != nullptr);
         assert(commandListCount > 0);
 
@@ -3619,9 +3666,9 @@ namespace plume {
             submitInfo.signalSemaphoreCount = uint32_t(signalSemaphoreVector.size());
         }
 
+        VulkanCommandFence *interfaceFence = static_cast<VulkanCommandFence *>(signalFence);
         VkFence submitFence = VK_NULL_HANDLE;
-        if (signalFence != nullptr) {
-            VulkanCommandFence *interfaceFence = static_cast<VulkanCommandFence *>(signalFence);
+        if (interfaceFence != nullptr) {
             submitFence = interfaceFence->vk;
         }
 
@@ -3631,10 +3678,21 @@ namespace plume {
             res = vkQueueSubmit(queue->vk, 1, &submitInfo, submitFence);
         }
 
+        RenderSubmitResult result;
+        result.nativeCode = int32_t(res);
+        if (interfaceFence != nullptr) {
+            // A failed submission never signals the fence, so make any later wait on it report the failure.
+            interfaceFence->submitResult.store(res, std::memory_order_relaxed);
+        }
+
         if (res != VK_SUCCESS) {
             fprintf(stderr, "vkQueueSubmit failed with error code 0x%X.\n", res);
-            return;
+            result.status = (res == VK_ERROR_DEVICE_LOST) ? RenderSubmitStatus::DEVICE_LOST : RenderSubmitStatus::FAILED;
+            return result;
         }
+
+        result.status = RenderSubmitStatus::SUBMITTED;
+        return result;
     }
     
     void VulkanCommandQueue::waitForCommandFence(RenderCommandFence *fence) {
@@ -3648,6 +3706,41 @@ namespace plume {
         }
 
         vkResetFences(device->vk, 1, &interfaceFence->vk);
+    }
+
+    RenderWaitResult VulkanCommandQueue::waitForCommandFence(RenderCommandFence *fence, uint64_t timeoutNs) {
+        assert(fence != nullptr);
+
+        VulkanCommandFence *interfaceFence = static_cast<VulkanCommandFence *>(fence);
+        RenderWaitResult result;
+        const VkResult submitResult = interfaceFence->submitResult.load(std::memory_order_relaxed);
+        if (submitResult != VK_SUCCESS) {
+            // The submission meant to signal this fence failed, so waiting on it can never succeed.
+            result.status = (submitResult == VK_ERROR_DEVICE_LOST) ? RenderWaitStatus::DEVICE_LOST : RenderWaitStatus::FAILED;
+            result.nativeCode = int32_t(submitResult);
+            return result;
+        }
+
+        const VkResult res = vkWaitForFences(device->vk, 1, &interfaceFence->vk, VK_TRUE, timeoutNs);
+        result.nativeCode = int32_t(res);
+        switch (res) {
+        case VK_SUCCESS:
+            // Only reset the fence once the wait observed it signaled, so a timed out wait can be retried.
+            vkResetFences(device->vk, 1, &interfaceFence->vk);
+            result.status = RenderWaitStatus::SIGNALED;
+            break;
+        case VK_TIMEOUT:
+            result.status = RenderWaitStatus::TIMEOUT;
+            break;
+        case VK_ERROR_DEVICE_LOST:
+            result.status = RenderWaitStatus::DEVICE_LOST;
+            break;
+        default:
+            result.status = RenderWaitStatus::FAILED;
+            break;
+        }
+
+        return result;
     }
 
     // VulkanPool

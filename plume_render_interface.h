@@ -89,6 +89,11 @@ namespace plume {
         virtual ~RenderSwapChain() { }
         virtual bool present(uint32_t textureIndex, RenderCommandSemaphore **waitSemaphores, uint32_t waitSemaphoreCount) = 0;
         virtual void wait() = 0;
+
+        // Same as present and wait, but report the distinct outcome. present() returns true for exactly the results where
+        // the backend reports success. wait(timeoutNs) is bounded (UINT64_MAX waits indefinitely).
+        virtual RenderPresentResult presentChecked(uint32_t textureIndex, RenderCommandSemaphore **waitSemaphores, uint32_t waitSemaphoreCount) = 0;
+        virtual RenderWaitResult wait(uint64_t timeoutNs) = 0;
         virtual bool resize() = 0;
         virtual bool needsResize() const = 0;
         virtual void setVsyncEnabled(bool vsyncEnabled) = 0;
@@ -203,6 +208,17 @@ namespace plume {
         virtual std::unique_ptr<RenderSwapChain> createSwapChain(const RenderSwapChainDesc &desc) = 0;
         virtual void executeCommandLists(const RenderCommandList **commandLists, uint32_t commandListCount, RenderCommandSemaphore **waitSemaphores = nullptr, uint32_t waitSemaphoreCount = 0, RenderCommandSemaphore **signalSemaphores = nullptr, uint32_t signalSemaphoreCount = 0, RenderCommandFence *signalFence = nullptr) = 0;
         virtual void waitForCommandFence(RenderCommandFence *fence) = 0;
+
+        // Same as executeCommandLists, but reports whether the submission and the fence/semaphore signals succeeded. A fence whose
+        // submission failed never reports SIGNALED from the timed waitForCommandFence.
+        virtual RenderSubmitResult executeCommandListsChecked(const RenderCommandList **commandLists, uint32_t commandListCount, RenderCommandSemaphore **waitSemaphores = nullptr, uint32_t waitSemaphoreCount = 0, RenderCommandSemaphore **signalSemaphores = nullptr, uint32_t signalSemaphoreCount = 0, RenderCommandFence *signalFence = nullptr) = 0;
+
+        // Waits for at most timeoutNs nanoseconds (UINT64_MAX waits indefinitely) and reports the outcome. The fence is only
+        // reset by a wait that returns SIGNALED, so a timed out wait can be retried.
+        // After TIMEOUT the submission is still in flight: wait again and do not signal the fence from another submission until
+        // a wait returns something other than TIMEOUT (Vulkan requires the fence to be unsignaled and not pending at submit).
+        // FAILED from a checked submission does not mean that no GPU work is in flight.
+        virtual RenderWaitResult waitForCommandFence(RenderCommandFence *fence, uint64_t timeoutNs) = 0;
 
         // Concrete implementation shortcuts.
         inline void executeCommandLists(const RenderCommandList *commandList, RenderCommandFence *signalFence = nullptr) {

@@ -1938,6 +1938,10 @@ namespace plume {
     }
 
     bool MetalSwapChain::present(const uint32_t textureIndex, RenderCommandSemaphore **waitSemaphores, const uint32_t waitSemaphoreCount) {
+        return presentChecked(textureIndex, waitSemaphores, waitSemaphoreCount).status == RenderPresentStatus::PRESENTED;
+    }
+
+    RenderPresentResult MetalSwapChain::presentChecked(const uint32_t textureIndex, RenderCommandSemaphore **waitSemaphores, const uint32_t waitSemaphoreCount) {
         assert(layer != nullptr && "Cannot present without a valid layer.");
 
         MetalAutoreleasePool releasePool;
@@ -1976,19 +1980,44 @@ namespace plume {
 
         presentBuffer->commit();
 
-        return true;
+        // Metal reports no present outcome at commit time.
+        RenderPresentResult result;
+        result.status = RenderPresentStatus::PRESENTED;
+        return result;
     }
 
     void MetalSwapChain::wait() {
+        wait(std::chrono::nanoseconds(std::chrono::seconds(1)).count());
+    }
+
+    RenderWaitResult MetalSwapChain::wait(uint64_t timeoutNs) {
         assert(desc.enablePresentWait && "Present wait should've been explicitly enabled during swap chain creation before using the wait function.");
 
         MetalAutoreleasePool releasePool;
+        RenderWaitResult result;
+        result.status = RenderWaitStatus::SIGNALED;
         if (currentPresentId >= desc.maxFrameLatency) {
             std::unique_lock lock(lastPresentedIdMutex);
-            lastPresentedIdCondVar.wait_for(lock, std::chrono::seconds(1), [this] {
+            const auto presented = [this] {
                 return lastPresentedId >= currentPresentId - (desc.maxFrameLatency - 1);
-            });
+            };
+
+            bool signaled;
+            if (timeoutNs == UINT64_MAX) {
+                lastPresentedIdCondVar.wait(lock, presented);
+                signaled = true;
+            }
+            else {
+                // Clamp so the chrono arithmetic inside wait_for cannot overflow.
+                constexpr uint64_t maxTimeoutNs = 365ULL * 24ULL * 3600ULL * 1000000000ULL;
+                const uint64_t clampedTimeoutNs = std::min<uint64_t>(timeoutNs, maxTimeoutNs);
+                signaled = lastPresentedIdCondVar.wait_for(lock, std::chrono::nanoseconds(clampedTimeoutNs), presented);
+            }
+
+            result.status = signaled ? RenderWaitStatus::SIGNALED : RenderWaitStatus::TIMEOUT;
         }
+
+        return result;
     }
 
     bool MetalSwapChain::resize() {
@@ -3681,6 +3710,10 @@ namespace plume {
     }
 
     void MetalCommandQueue::executeCommandLists(const RenderCommandList **commandLists, const uint32_t commandListCount, RenderCommandSemaphore **waitSemaphores, const uint32_t waitSemaphoreCount, RenderCommandSemaphore **signalSemaphores, const uint32_t signalSemaphoreCount, RenderCommandFence *signalFence) {
+        executeCommandListsChecked(commandLists, commandListCount, waitSemaphores, waitSemaphoreCount, signalSemaphores, signalSemaphoreCount, signalFence);
+    }
+
+    RenderSubmitResult MetalCommandQueue::executeCommandListsChecked(const RenderCommandList **commandLists, const uint32_t commandListCount, RenderCommandSemaphore **waitSemaphores, const uint32_t waitSemaphoreCount, RenderCommandSemaphore **signalSemaphores, const uint32_t signalSemaphoreCount, RenderCommandFence *signalFence) {
         assert(commandLists != nullptr);
         assert(commandListCount > 0);
 
@@ -3713,8 +3746,15 @@ namespace plume {
         interfaceCommandList->mtl->enqueue();
 
         if (signalFence != nullptr) {
+            static_cast<MetalCommandFence *>(signalFence)->errorCode = 0;
             interfaceCommandList->mtl->addCompletedHandler([signalFence](MTL::CommandBuffer* cmdBuffer) {
-                dispatch_semaphore_signal(static_cast<MetalCommandFence *>(signalFence)->semaphore);
+                MetalCommandFence *metalFence = static_cast<MetalCommandFence *>(signalFence);
+                if (cmdBuffer->status() == MTL::CommandBufferStatusError) {
+                    const NS::Error *error = cmdBuffer->error();
+                    metalFence->errorCode = (error != nullptr) ? int32_t(error->code()) : -1;
+                }
+
+                dispatch_semaphore_signal(metalFence->semaphore);
             });
         }
 
@@ -3725,12 +3765,46 @@ namespace plume {
 
         MetalCommandList *mutableCommandList = const_cast<MetalCommandList*>(interfaceCommandList);
         mutableCommandList->commit();
+
+        // Metal reports no submission outcome at commit time. Execution errors surface through the fence wait.
+        RenderSubmitResult result;
+        result.status = RenderSubmitStatus::SUBMITTED;
+        return result;
     }
 
     void MetalCommandQueue::waitForCommandFence(RenderCommandFence *fence) {
         MetalAutoreleasePool releasePool;
         const MetalCommandFence *metalFence = static_cast<MetalCommandFence *>(fence);
         dispatch_semaphore_wait(metalFence->semaphore, DISPATCH_TIME_FOREVER);
+    }
+
+    RenderWaitResult MetalCommandQueue::waitForCommandFence(RenderCommandFence *fence, uint64_t timeoutNs) {
+        assert(fence != nullptr);
+
+        MetalAutoreleasePool releasePool;
+        const MetalCommandFence *metalFence = static_cast<MetalCommandFence *>(fence);
+        const dispatch_time_t timeout = (timeoutNs == UINT64_MAX) ? DISPATCH_TIME_FOREVER : dispatch_time(DISPATCH_TIME_NOW, int64_t(std::min<uint64_t>(timeoutNs, uint64_t(INT64_MAX))));
+
+        // dispatch_semaphore_wait only consumes the signal when it returns zero, so a timed out wait can be retried.
+        RenderWaitResult result;
+        if (dispatch_semaphore_wait(metalFence->semaphore, timeout) != 0) {
+            result.status = RenderWaitStatus::TIMEOUT;
+            return result;
+        }
+
+        const int32_t errorCode = metalFence->errorCode;
+        result.nativeCode = errorCode;
+        if (errorCode == 0) {
+            result.status = RenderWaitStatus::SIGNALED;
+        }
+        else if (errorCode == int32_t(MTL::CommandBufferErrorDeviceRemoved)) {
+            result.status = RenderWaitStatus::DEVICE_LOST;
+        }
+        else {
+            result.status = RenderWaitStatus::FAILED;
+        }
+
+        return result;
     }
 
     // MetalPipelineLayout

@@ -250,6 +250,8 @@ namespace plume {
         ~MetalSwapChain() override;
         bool present(uint32_t textureIndex, RenderCommandSemaphore **waitSemaphores, uint32_t waitSemaphoreCount) override;
         void wait() override;
+        RenderPresentResult presentChecked(uint32_t textureIndex, RenderCommandSemaphore **waitSemaphores, uint32_t waitSemaphoreCount) override;
+        RenderWaitResult wait(uint64_t timeoutNs) override;
         bool resize() override;
         bool needsResize() const override;
         void setVsyncEnabled(bool vsyncEnabled) override;
@@ -524,6 +526,7 @@ namespace plume {
 
     struct MetalCommandFence : RenderCommandFence {
         dispatch_semaphore_t semaphore;
+        std::atomic<int32_t> errorCode{0}; // Non-zero if the command buffer that signals the fence finished with an error.
 
         MetalCommandFence(MetalDevice *device);
         ~MetalCommandFence() override;
@@ -547,6 +550,8 @@ namespace plume {
         std::unique_ptr<RenderSwapChain> createSwapChain(const RenderSwapChainDesc &desc) override;
         void executeCommandLists(const RenderCommandList **commandLists, uint32_t commandListCount, RenderCommandSemaphore **waitSemaphores, uint32_t waitSemaphoreCount, RenderCommandSemaphore **signalSemaphores, uint32_t signalSemaphoreCount, RenderCommandFence *signalFence) override;
         void waitForCommandFence(RenderCommandFence *fence) override;
+        RenderSubmitResult executeCommandListsChecked(const RenderCommandList **commandLists, uint32_t commandListCount, RenderCommandSemaphore **waitSemaphores, uint32_t waitSemaphoreCount, RenderCommandSemaphore **signalSemaphores, uint32_t signalSemaphoreCount, RenderCommandFence *signalFence) override;
+        RenderWaitResult waitForCommandFence(RenderCommandFence *fence, uint64_t timeoutNs) override;
     };
 
     struct MetalBuffer : RenderBuffer {

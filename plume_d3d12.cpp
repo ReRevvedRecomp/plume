@@ -7,6 +7,7 @@
 
 #include "plume_d3d12.h"
 
+#include <chrono>
 #include <unordered_set>
 
 #include <dxgi1_5.h>
@@ -1313,6 +1314,28 @@ namespace plume {
         }
     }
 
+    // Timed wait helpers.
+
+    static DWORD toWaitMilliseconds(uint64_t timeoutNs) {
+        if (timeoutNs == UINT64_MAX) {
+            return INFINITE;
+        }
+
+        // Round up so a non-zero timeout never degrades into a poll.
+        const uint64_t milliseconds = (timeoutNs / 1000000ULL) + (((timeoutNs % 1000000ULL) != 0) ? 1 : 0);
+        return DWORD(std::min<uint64_t>(milliseconds, INFINITE - 1));
+    }
+
+    static bool isDeviceLostResult(HRESULT res) {
+        return (res == DXGI_ERROR_DEVICE_REMOVED) || (res == DXGI_ERROR_DEVICE_RESET) || (res == DXGI_ERROR_DEVICE_HUNG) || (res == DXGI_ERROR_DRIVER_INTERNAL_ERROR);
+    }
+
+    static HRESULT lastErrorToResult() {
+        // A wait can fail with a code that does not map to a failing HRESULT (e.g. WAIT_ABANDONED), so never report success.
+        const HRESULT res = HRESULT_FROM_WIN32(GetLastError());
+        return FAILED(res) ? res : E_FAIL;
+    }
+
     // D3D12SwapChain
 
     D3D12SwapChain::D3D12SwapChain(D3D12CommandQueue *commandQueue, const RenderSwapChainDesc &desc) {
@@ -1389,20 +1412,76 @@ namespace plume {
     }
 
     bool D3D12SwapChain::present(uint32_t textureIndex, RenderCommandSemaphore **waitSemaphores, uint32_t waitSemaphoreCount) {
+        return SUCCEEDED(presentChecked(textureIndex, waitSemaphores, waitSemaphoreCount).nativeCode);
+    }
+
+    RenderPresentResult D3D12SwapChain::presentChecked(uint32_t textureIndex, RenderCommandSemaphore **waitSemaphores, uint32_t waitSemaphoreCount) {
         // If using present wait, we prefer using a SyncInterval of 0 even when Vsync is enabled. Tearing won't happen if DXGI_PRESENT_ALLOW_TEARING is not specified.
         const bool tearingAllowed = (swapChainFlags & DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING) != 0U;
         UINT syncInterval = (vsyncEnabled && !desc.enablePresentWait) ? 1 : 0;
         UINT flags = (!vsyncEnabled && tearingAllowed) ? DXGI_PRESENT_ALLOW_TEARING : 0;
         HRESULT res = d3d->Present(syncInterval, flags);
-        return SUCCEEDED(res);
+
+        RenderPresentResult result;
+        result.nativeCode = res;
+        if (res == DXGI_STATUS_OCCLUDED) {
+            result.status = RenderPresentStatus::OCCLUDED;
+        }
+        else if (SUCCEEDED(res)) {
+            // Other success codes, such as DXGI_STATUS_MODE_CHANGE_IN_PROGRESS, count as presented.
+            result.status = RenderPresentStatus::PRESENTED;
+        }
+        else if (isDeviceLostResult(res)) {
+            // Report the reason from the device like the fence waits do, as it is more specific than the DXGI code.
+            const HRESULT removedReason = commandQueue->device->d3d->GetDeviceRemovedReason();
+            result.status = RenderPresentStatus::DEVICE_LOST;
+            result.nativeCode = FAILED(removedReason) ? removedReason : res;
+        }
+        else {
+            result.status = RenderPresentStatus::FAILED;
+        }
+
+        return result;
     }
 
     void D3D12SwapChain::wait() {
         assert(desc.enablePresentWait && "Present wait should've been explicitly enabled during swap chain creation before using the wait function.");
 
         if (waitableObject != NULL) {
-            WaitForSingleObject(waitableObject, INFINITE);
+            wait(UINT64_MAX);
         }
+    }
+
+    RenderWaitResult D3D12SwapChain::wait(uint64_t timeoutNs) {
+        assert(desc.enablePresentWait && "Present wait should've been explicitly enabled during swap chain creation before using the wait function.");
+
+        RenderWaitResult result;
+        if (waitableObject == NULL) {
+            result.status = RenderWaitStatus::FAILED;
+            result.nativeCode = E_HANDLE;
+            return result;
+        }
+
+        const DWORD waitResult = WaitForSingleObject(waitableObject, toWaitMilliseconds(timeoutNs));
+        if (waitResult == WAIT_OBJECT_0) {
+            result.status = RenderWaitStatus::SIGNALED;
+        }
+        else if (waitResult == WAIT_TIMEOUT) {
+            const HRESULT removedReason = commandQueue->device->d3d->GetDeviceRemovedReason();
+            if (FAILED(removedReason)) {
+                result.status = RenderWaitStatus::DEVICE_LOST;
+                result.nativeCode = removedReason;
+            }
+            else {
+                result.status = RenderWaitStatus::TIMEOUT;
+            }
+        }
+        else {
+            result.status = RenderWaitStatus::FAILED;
+            result.nativeCode = lastErrorToResult();
+        }
+
+        return result;
     }
 
     bool D3D12SwapChain::resize() {
@@ -2677,12 +2756,33 @@ namespace plume {
     }
 
     void D3D12CommandQueue::executeCommandLists(const RenderCommandList **commandLists, uint32_t commandListCount, RenderCommandSemaphore **waitSemaphores, uint32_t waitSemaphoreCount, RenderCommandSemaphore **signalSemaphores, uint32_t signalSemaphoreCount, RenderCommandFence *signalFence) {
+        executeCommandListsChecked(commandLists, commandListCount, waitSemaphores, waitSemaphoreCount, signalSemaphores, signalSemaphoreCount, signalFence);
+    }
+
+    RenderSubmitResult D3D12CommandQueue::executeCommandListsChecked(const RenderCommandList **commandLists, uint32_t commandListCount, RenderCommandSemaphore **waitSemaphores, uint32_t waitSemaphoreCount, RenderCommandSemaphore **signalSemaphores, uint32_t signalSemaphoreCount, RenderCommandFence *signalFence) {
         assert(commandLists != nullptr);
         assert(commandListCount > 0);
 
+        D3D12CommandFence *interfaceFence = static_cast<D3D12CommandFence *>(signalFence);
+        auto fail = [&](HRESULT res) {
+            // The fence will never be signaled by this submission, so make any later wait on it report the failure.
+            if (interfaceFence != nullptr) {
+                interfaceFence->submitResult.store(res, std::memory_order_relaxed);
+            }
+
+            RenderSubmitResult result;
+            result.status = isDeviceLostResult(res) ? RenderSubmitStatus::DEVICE_LOST : RenderSubmitStatus::FAILED;
+            result.nativeCode = res;
+            return result;
+        };
+
         for (uint32_t i = 0; i < waitSemaphoreCount; i++) {
             D3D12CommandSemaphore *interfaceSemaphore = static_cast<D3D12CommandSemaphore *>(waitSemaphores[i]);
-            d3d->Wait(interfaceSemaphore->d3d, interfaceSemaphore->semaphoreValue);
+            HRESULT res = d3d->Wait(interfaceSemaphore->d3d, interfaceSemaphore->semaphoreValue);
+            if (FAILED(res)) {
+                fprintf(stderr, "ID3D12CommandQueue::Wait failed with error code 0x%lX.\n", res);
+                return fail(res);
+            }
         }
 
         thread_local std::vector<ID3D12CommandList *> executionVector;
@@ -2698,16 +2798,37 @@ namespace plume {
 
         for (uint32_t i = 0; i < signalSemaphoreCount; i++) {
             D3D12CommandSemaphore *interfaceSemaphore = static_cast<D3D12CommandSemaphore *>(signalSemaphores[i]);
+
+            // Only advance the semaphore value once the signal was accepted, otherwise later waits would target a value that is never reached.
+            HRESULT res = d3d->Signal(interfaceSemaphore->d3d, interfaceSemaphore->semaphoreValue + 1);
+            if (FAILED(res)) {
+                fprintf(stderr, "ID3D12CommandQueue::Signal failed with error code 0x%lX.\n", res);
+                return fail(res);
+            }
+
             interfaceSemaphore->semaphoreValue++;
-            d3d->Signal(interfaceSemaphore->d3d, interfaceSemaphore->semaphoreValue);
         }
-        
-        if (signalFence != nullptr) {
-            D3D12CommandFence *interfaceFence = static_cast<D3D12CommandFence *>(signalFence);
-            d3d->Signal(interfaceFence->d3d, interfaceFence->fenceValue);
-            interfaceFence->d3d->SetEventOnCompletion(interfaceFence->fenceValue, interfaceFence->fenceEvent);
+
+        if (interfaceFence != nullptr) {
+            HRESULT res = d3d->Signal(interfaceFence->d3d, interfaceFence->fenceValue);
+            if (FAILED(res)) {
+                fprintf(stderr, "ID3D12CommandQueue::Signal failed with error code 0x%lX.\n", res);
+                return fail(res);
+            }
+
+            res = interfaceFence->d3d->SetEventOnCompletion(interfaceFence->fenceValue, interfaceFence->fenceEvent);
             interfaceFence->fenceValue++;
+            if (FAILED(res)) {
+                fprintf(stderr, "ID3D12Fence::SetEventOnCompletion failed with error code 0x%lX.\n", res);
+                return fail(res);
+            }
+
+            interfaceFence->submitResult.store(S_OK, std::memory_order_relaxed);
         }
+
+        RenderSubmitResult result;
+        result.status = RenderSubmitStatus::SUBMITTED;
+        return result;
     }
 
     void D3D12CommandQueue::waitForCommandFence(RenderCommandFence *fence) {
@@ -2715,6 +2836,69 @@ namespace plume {
 
         D3D12CommandFence *interfaceFence = static_cast<D3D12CommandFence *>(fence);
         WaitForSingleObjectEx(interfaceFence->fenceEvent, INFINITE, FALSE);
+    }
+
+    RenderWaitResult D3D12CommandQueue::waitForCommandFence(RenderCommandFence *fence, uint64_t timeoutNs) {
+        assert(fence != nullptr);
+
+        D3D12CommandFence *interfaceFence = static_cast<D3D12CommandFence *>(fence);
+        RenderWaitResult result;
+        const HRESULT submitResult = interfaceFence->submitResult.load(std::memory_order_relaxed);
+        if (FAILED(submitResult)) {
+            // The submission meant to signal this fence failed, so waiting on it can never succeed.
+            result.status = isDeviceLostResult(submitResult) ? RenderWaitStatus::DEVICE_LOST : RenderWaitStatus::FAILED;
+            result.nativeCode = submitResult;
+            return result;
+        }
+
+        // The event is auto-reset and every fenced submission re-registers it, so a wake-up can come from an earlier
+        // submission that completed after a timed out wait. Only the last signaled value counts as done.
+        const UINT64 targetValue = interfaceFence->fenceValue - 1;
+        const auto startTime = std::chrono::steady_clock::now();
+        while (true) {
+            DWORD waitMilliseconds = INFINITE;
+            if (timeoutNs != UINT64_MAX) {
+                const uint64_t elapsedNs = uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - startTime).count());
+                waitMilliseconds = toWaitMilliseconds((elapsedNs < timeoutNs) ? (timeoutNs - elapsedNs) : 0);
+            }
+
+            const DWORD waitResult = WaitForSingleObjectEx(interfaceFence->fenceEvent, waitMilliseconds, FALSE);
+            if (waitResult == WAIT_OBJECT_0) {
+                const UINT64 completedValue = interfaceFence->d3d->GetCompletedValue();
+
+                // Device removal also signals the event, but leaves the completed value at UINT64_MAX.
+                if (completedValue == UINT64_MAX) {
+                    result.status = RenderWaitStatus::DEVICE_LOST;
+                    result.nativeCode = device->d3d->GetDeviceRemovedReason();
+                    return result;
+                }
+
+                if (completedValue >= targetValue) {
+                    result.status = RenderWaitStatus::SIGNALED;
+                    return result;
+                }
+
+                // Stale wake-up, keep waiting for the remaining time.
+            }
+            else if (waitResult == WAIT_TIMEOUT) {
+                // The event stays armed after a timeout, so the wait can be retried.
+                const HRESULT removedReason = device->d3d->GetDeviceRemovedReason();
+                if (FAILED(removedReason)) {
+                    result.status = RenderWaitStatus::DEVICE_LOST;
+                    result.nativeCode = removedReason;
+                }
+                else {
+                    result.status = RenderWaitStatus::TIMEOUT;
+                }
+
+                return result;
+            }
+            else {
+                result.status = RenderWaitStatus::FAILED;
+                result.nativeCode = lastErrorToResult();
+                return result;
+            }
+        }
     }
 
     // D3D12Buffer

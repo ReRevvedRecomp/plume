@@ -191,6 +191,47 @@ namespace plume {
         COPY
     };
 
+    // Outcome of a wait with a timeout. Timeouts are expressed in nanoseconds and UINT64_MAX waits indefinitely.
+    enum class RenderWaitStatus {
+        SIGNALED,
+        TIMEOUT,
+        DEVICE_LOST,
+        FAILED
+    };
+
+    // The raw code is the backend's own result (HRESULT for D3D12, VkResult for Vulkan) and 0 if the backend has none.
+    struct RenderWaitResult {
+        RenderWaitStatus status = RenderWaitStatus::FAILED;
+        int32_t nativeCode = 0;
+    };
+
+    // Outcome of submitting command lists to a queue.
+    enum class RenderSubmitStatus {
+        SUBMITTED,
+        DEVICE_LOST,
+        FAILED
+    };
+
+    struct RenderSubmitResult {
+        RenderSubmitStatus status = RenderSubmitStatus::FAILED;
+        int32_t nativeCode = 0;
+    };
+
+    // Outcome of presenting a swap chain image. OUT_OF_DATE_OR_SUBOPTIMAL covers Vulkan's VK_ERROR_OUT_OF_DATE_KHR
+    // and VK_SUBOPTIMAL_KHR and means the swap chain should be resized.
+    enum class RenderPresentStatus {
+        PRESENTED,
+        OCCLUDED,
+        OUT_OF_DATE_OR_SUBOPTIMAL,
+        DEVICE_LOST,
+        FAILED
+    };
+
+    struct RenderPresentResult {
+        RenderPresentStatus status = RenderPresentStatus::FAILED;
+        int32_t nativeCode = 0;
+    };
+
     enum class RenderPrimitiveTopology {
         UNKNOWN,
         POINT_LIST,

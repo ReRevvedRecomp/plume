@@ -9,6 +9,7 @@
 
 #include "plume_render_interface.h"
 
+#include <atomic>
 #include <map>
 #include <mutex>
 #include <unordered_map>
@@ -116,6 +117,8 @@ namespace plume {
         ~D3D12SwapChain() override;
         bool present(uint32_t textureIndex, RenderCommandSemaphore **waitSemaphores, uint32_t waitSemaphoreCount) override;
         void wait() override;
+        RenderPresentResult presentChecked(uint32_t textureIndex, RenderCommandSemaphore **waitSemaphores, uint32_t waitSemaphoreCount) override;
+        RenderWaitResult wait(uint64_t timeoutNs) override;
         bool resize() override;
         bool needsResize() const override;
         void setVsyncEnabled(bool vsyncEnabled) override;
@@ -241,6 +244,7 @@ namespace plume {
         D3D12Device *device = nullptr;
         HANDLE fenceEvent = 0;
         UINT64 fenceValue = 0;
+        std::atomic<HRESULT> submitResult{ S_OK }; // Failure of the last submission that was meant to signal this fence.
 
         D3D12CommandFence(D3D12Device *device);
         ~D3D12CommandFence() override;
@@ -266,6 +270,8 @@ namespace plume {
         std::unique_ptr<RenderSwapChain> createSwapChain(const RenderSwapChainDesc &desc) override;
         void executeCommandLists(const RenderCommandList **commandLists, uint32_t commandListCount, RenderCommandSemaphore **waitSemaphores, uint32_t waitSemaphoreCount, RenderCommandSemaphore **signalSemaphores, uint32_t signalSemaphoreCount, RenderCommandFence *signalFence) override;
         void waitForCommandFence(RenderCommandFence *fence) override;
+        RenderSubmitResult executeCommandListsChecked(const RenderCommandList **commandLists, uint32_t commandListCount, RenderCommandSemaphore **waitSemaphores, uint32_t waitSemaphoreCount, RenderCommandSemaphore **signalSemaphores, uint32_t signalSemaphoreCount, RenderCommandFence *signalFence) override;
+        RenderWaitResult waitForCommandFence(RenderCommandFence *fence, uint64_t timeoutNs) override;
     };
 
     struct D3D12Buffer : RenderBuffer {
