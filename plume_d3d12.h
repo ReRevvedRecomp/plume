@@ -206,7 +206,7 @@ namespace plume {
 
         D3D12CommandList(D3D12CommandQueue *queue);
         ~D3D12CommandList() override;
-        bool isValid() const { return SUCCEEDED(creationResult); }
+        bool isValid() const override { return SUCCEEDED(creationResult) && (d3d != nullptr) && (commandAllocator != nullptr); }
         HRESULT getCreationResult() const { return creationResult; }
         void begin() override;
         void end() override;
@@ -270,7 +270,7 @@ namespace plume {
 
         D3D12CommandFence(D3D12Device *device);
         ~D3D12CommandFence() override;
-        bool isValid() const { return SUCCEEDED(creationResult); }
+        bool isValid() const override { return SUCCEEDED(creationResult); }
         HRESULT getCreationResult() const { return creationResult; }
     };
 
@@ -281,6 +281,7 @@ namespace plume {
 
         D3D12CommandSemaphore(D3D12Device *device);
         ~D3D12CommandSemaphore() override;
+        bool isValid() const override { return d3d != nullptr; }
     };
 
     struct D3D12CommandQueue : RenderCommandQueue {
@@ -336,6 +337,7 @@ namespace plume {
         D3D12Texture() = default;
         D3D12Texture(D3D12Device *device, D3D12Pool *pool, const RenderTextureDesc &desc);
         ~D3D12Texture() override;
+        bool isValid() const override { return d3d != nullptr; }
         std::unique_ptr<RenderTextureView> createTextureView(const RenderTextureViewDesc &desc) const override;
         void setName(const std::string &name) override;
     };
@@ -509,6 +511,7 @@ namespace plume {
         const RenderDeviceCapabilities &getCapabilities() const override;
         const RenderDeviceDescription &getDescription() const override;
         RenderSampleCounts getSampleCountsSupported(RenderFormat format) const override;
+        bool isDeviceLost() const override { return (d3d != nullptr) && FAILED(d3d->GetDeviceRemovedReason()); }
         void release();
         bool isValid() const;
         bool beginCapture() override;

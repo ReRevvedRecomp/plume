@@ -2946,7 +2946,7 @@ namespace plume {
         assert(commandListCount > 0);
 
         D3D12CommandFence *interfaceFence = static_cast<D3D12CommandFence *>(signalFence);
-        auto fail = [&](HRESULT res) {
+        auto fail = [&](HRESULT res, bool nothingQueued = false) {
             // The fence will never be signaled by this submission, so make any later wait on it report the failure.
             if (interfaceFence != nullptr) {
                 interfaceFence->submitResult.store(res, std::memory_order_relaxed);
@@ -2955,6 +2955,7 @@ namespace plume {
             RenderSubmitResult result;
             result.status = isDeviceLostResult(res) ? RenderSubmitStatus::DEVICE_LOST : RenderSubmitStatus::FAILED;
             result.nativeCode = res;
+            result.nothingQueued = nothingQueued;
             return result;
         };
 
@@ -2963,7 +2964,7 @@ namespace plume {
             HRESULT res = d3d->Wait(interfaceSemaphore->d3d, interfaceSemaphore->semaphoreValue);
             if (FAILED(res)) {
                 fprintf(stderr, "ID3D12CommandQueue::Wait failed with error code 0x%lX.\n", res);
-                return fail(res);
+                return fail(res, i == 0);
             }
         }
 

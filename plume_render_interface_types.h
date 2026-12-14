@@ -229,6 +229,10 @@ namespace plume {
     struct RenderSubmitResult {
         RenderSubmitStatus status = RenderSubmitStatus::FAILED;
         int32_t nativeCode = 0;
+
+        // Set on failure only if no work reached the queue and the batch can be recorded again.
+        // Success and failures with unknown queue state both leave this flag clear.
+        bool nothingQueued = false;
     };
 
     // Outcome of presenting a swap chain image. OUT_OF_DATE_OR_SUBOPTIMAL covers Vulkan's VK_ERROR_OUT_OF_DATE_KHR
@@ -243,6 +247,22 @@ namespace plume {
 
     struct RenderPresentResult {
         RenderPresentStatus status = RenderPresentStatus::FAILED;
+        int32_t nativeCode = 0;
+    };
+
+    // ACQUIRED and SUBOPTIMAL return an image and signal the semaphore. Resize soon after SUBOPTIMAL.
+    // OUT_OF_DATE and TIMEOUT leave the semaphore unused and return no image.
+    enum class RenderAcquireStatus {
+        ACQUIRED,
+        SUBOPTIMAL,
+        OUT_OF_DATE,
+        TIMEOUT,
+        DEVICE_LOST,
+        FAILED
+    };
+
+    struct RenderAcquireResult {
+        RenderAcquireStatus status = RenderAcquireStatus::FAILED;
         int32_t nativeCode = 0;
     };
 
@@ -1225,6 +1245,17 @@ namespace plume {
         bool enablePresentWait = false;
         uint32_t maxFrameLatency = 0;
 
+        // Vulkan tracks a fence per present so callers can wait before reusing semaphores.
+        // Requires swapChainMaintenance (VK_EXT_swapchain_maintenance1). Other backends ignore this flag.
+        bool enablePresentFences = false;
+
+        // Vulkan retains oldSwapchain after resize until the caller collects it. Other backends ignore this flag.
+        bool deferRetiredSwapChains = false;
+
+        // Request Vulkan transfer source usage. Check VulkanSwapChain::transferSourceGranted before copying.
+        // Other backends ignore this flag.
+        bool transferSource = false;
+
         RenderSwapChainDesc() = default;
 
         RenderSwapChainDesc(RenderWindow renderWindow, RenderFormat format, uint32_t textureCount, bool enablePresentWait = false, uint32_t maxFrameLatency = 0) {
@@ -1879,6 +1910,9 @@ namespace plume {
 
         // Present.
         bool presentWait = false;
+
+        // VK_EXT_swapchain_maintenance1 enables RenderSwapChainDesc::enablePresentFences and VulkanSwapChain::releaseImages.
+        bool swapChainMaintenance = false;
         bool displayTiming = false;
 
         // Framebuffers.

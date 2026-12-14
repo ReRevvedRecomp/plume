@@ -40,12 +40,16 @@ namespace plume {
 
     struct RenderTextureView {
         virtual ~RenderTextureView() { }
+
+        // Vulkan requires a valid image view handle.
+        virtual bool isValid() const { return true; }
     };
 
     struct RenderTexture {
         virtual ~RenderTexture() { }
         virtual std::unique_ptr<RenderTextureView> createTextureView(const RenderTextureViewDesc &desc) const = 0;
         virtual void setName(const std::string &name) = 0;
+        virtual bool isValid() const { return true; }
     };
 
     struct RenderAccelerationStructure {
@@ -73,10 +77,16 @@ namespace plume {
 
     struct RenderCommandFence {
         virtual ~RenderCommandFence() { }
+
+        // False if native fence creation failed.
+        virtual bool isValid() const { return true; }
     };
 
     struct RenderCommandSemaphore {
         virtual ~RenderCommandSemaphore() { }
+
+        // False if the backend failed to create the native object.
+        virtual bool isValid() const { return true; }
     };
 
     struct RenderDescriptorSet {
@@ -109,6 +119,14 @@ namespace plume {
         virtual RenderTexture *getTexture(uint32_t textureIndex) = 0;
         virtual uint32_t getTextureCount() const = 0;
         virtual bool acquireTexture(RenderCommandSemaphore *signalSemaphore, uint32_t *textureIndex) = 0;
+
+        // Vulkan polls at zero and waits indefinitely at UINT64_MAX. The default ignores timeoutNs
+        // and maps acquireTexture to ACQUIRED or FAILED.
+        virtual RenderAcquireResult acquireTextureChecked(RenderCommandSemaphore *signalSemaphore, uint32_t *textureIndex, uint64_t timeoutNs) {
+            RenderAcquireResult result;
+            result.status = acquireTexture(signalSemaphore, textureIndex) ? RenderAcquireStatus::ACQUIRED : RenderAcquireStatus::FAILED;
+            return result;
+        }
         virtual RenderWindow getWindow() const = 0;
         virtual bool isEmpty() const = 0;
 
@@ -118,12 +136,16 @@ namespace plume {
 
     struct RenderFramebuffer {
         virtual ~RenderFramebuffer() { }
+
+        // Vulkan requires both a render pass and a framebuffer.
+        virtual bool isValid() const { return true; }
         virtual uint32_t getWidth() const = 0;
         virtual uint32_t getHeight() const = 0;
     };
 
     struct RenderCommandList {
         virtual ~RenderCommandList() { }
+        virtual bool isValid() const { return true; }
         virtual void begin() = 0;
         virtual void end() = 0;
         virtual void barriers(RenderBarrierStages stages, const RenderBufferBarrier *bufferBarriers, uint32_t bufferBarriersCount, const RenderTextureBarrier *textureBarriers, uint32_t textureBarriersCount) = 0;
@@ -274,6 +296,8 @@ namespace plume {
         virtual const RenderDeviceCapabilities &getCapabilities() const = 0;
         virtual const RenderDeviceDescription &getDescription() const = 0;
         virtual RenderSampleCounts getSampleCountsSupported(RenderFormat format) const = 0;
+        // Reports observed device loss. The default backend implementation returns false.
+        virtual bool isDeviceLost() const { return false; }
         virtual bool beginCapture() = 0;
         virtual bool endCapture() = 0;
     };

@@ -73,6 +73,7 @@ namespace plume {
     };
     
     static const std::unordered_set<std::string> OptionalDeviceExtensions = {
+        VK_EXT_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME,
         VK_EXT_DESCRIPTOR_INDEXING_EXTENSION_NAME,
         VK_EXT_SCALAR_BLOCK_LAYOUT_EXTENSION_NAME,
         VK_EXT_ROBUSTNESS_2_EXTENSION_NAME,
@@ -1195,6 +1196,10 @@ namespace plume {
             fprintf(stderr, "vkCreateImageView failed with error code 0x%X.\n", res);
             return;
         }
+    }
+
+    bool VulkanTextureView::isValid() const {
+        return vk != VK_NULL_HANDLE;
     }
 
     VulkanTextureView::~VulkanTextureView() {
@@ -2475,12 +2480,33 @@ namespace plume {
     }
 
     VulkanSwapChain::~VulkanSwapChain() {
-        releaseImageViews();
-        releaseSwapChain();
+        destroyPresentFences();
+        if (leaked) {
+            // Keep the device and instance alive as long as any child may still be in use.
+            commandQueue->device->leakedObjects.store(true, std::memory_order_relaxed);
+        }
 
-        if (surface != VK_NULL_HANDLE) {
-            VulkanInterface *renderInterface = commandQueue->device->renderInterface;
-            vkDestroySurfaceKHR(renderInterface->instance, surface, nullptr);
+        if (leaked) {
+            // Pending submissions may still reference these views. Clear the handles before texture destruction.
+            for (VulkanTexture &texture : textures) {
+                texture.imageView = VK_NULL_HANDLE;
+            }
+
+            for (VulkanTexture &texture : leakedTextures) {
+                texture.imageView = VK_NULL_HANDLE;
+            }
+        }
+        else {
+            releaseImageViews();
+            releaseSwapChain();
+            for (const VkSwapchainKHR chain : retired) {
+                vkDestroySwapchainKHR(commandQueue->device->vk, chain, nullptr);
+            }
+
+            if (surface != VK_NULL_HANDLE) {
+                VulkanInterface *renderInterface = commandQueue->device->renderInterface;
+                vkDestroySurfaceKHR(renderInterface->instance, surface, nullptr);
+            }
         }
 
         // Remove tracking from the parent command queue.
@@ -2527,10 +2553,49 @@ namespace plume {
             presentInfo.pNext = &presentId;
         }
         
+        VkSwapchainPresentFenceInfoEXT presentFenceInfo = {};
+        VkFence presentFence = VK_NULL_HANDLE;
+        if (desc.enablePresentFences) {
+            assert(commandQueue->device->capabilities.swapChainMaintenance && "Present fences need VK_EXT_swapchain_maintenance1.");
+
+            VkResult fenceResult = VK_SUCCESS;
+            presentFence = takePresentFence(&fenceResult);
+            if (presentFence == VK_NULL_HANDLE) {
+                // Without a fence we cannot track completion. Refuse the present before it reaches the queue.
+                markUnproven(vk);
+                RenderPresentResult refused;
+                refused.status = RenderPresentStatus::FAILED;
+                refused.nativeCode = int32_t(fenceResult);
+                return refused;
+            }
+
+            presentFenceInfo.sType = VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_FENCE_INFO_EXT;
+            presentFenceInfo.swapchainCount = 1;
+            presentFenceInfo.pFences = &presentFence;
+            presentFenceInfo.pNext = presentInfo.pNext;
+            presentInfo.pNext = &presentFenceInfo;
+        }
+
         VkResult res;
         {
             const std::scoped_lock queueLock(*commandQueue->queue->mutex);
             res = vkQueuePresentKHR(commandQueue->queue->vk, &presentInfo);
+            // Even an out-of-date present can enqueue semaphore waits. For results outside this set,
+            // treat both the waits and the fence as unresolved.
+            const bool enqueued = (res == VK_SUCCESS) || (res == VK_SUBOPTIMAL_KHR) || (res == VK_ERROR_OUT_OF_DATE_KHR);
+            if (presentFence != VK_NULL_HANDLE) {
+                if (enqueued) {
+                    presentFences.push_back({ presentFence, vk });
+                }
+                else {
+                    abandonedFences.push_back(presentFence);
+                }
+            }
+
+            // Teardown needs this information even when present fences are disabled.
+            if (!enqueued) {
+                markUnproven(vk);
+            }
         }
 
         commandQueue->device->noteResult(res);
@@ -2612,6 +2677,31 @@ namespace plume {
         return (vk != VK_NULL_HANDLE) && !textures.empty();
     }
 
+    RenderWaitResult VulkanSwapChain::waitPresentIdle() {
+        RenderWaitResult result;
+        VkResult res;
+        {
+            const std::scoped_lock queueLock(*commandQueue->queue->mutex);
+            res = vkQueueWaitIdle(commandQueue->queue->vk);
+        }
+
+        commandQueue->device->noteResult(res);
+        result.nativeCode = int32_t(res);
+        switch (res) {
+        case VK_SUCCESS:
+            result.status = RenderWaitStatus::SIGNALED;
+            break;
+        case VK_ERROR_DEVICE_LOST:
+            result.status = RenderWaitStatus::DEVICE_LOST;
+            break;
+        default:
+            result.status = RenderWaitStatus::FAILED;
+            break;
+        }
+
+        return result;
+    }
+
     RenderResizeResult VulkanSwapChain::resizeChecked() {
         return resizeInternal(false);
     }
@@ -2654,13 +2744,18 @@ namespace plume {
             return { RenderResizeStatus::ZERO_AREA, VK_SUCCESS };
         }
 
-        // From here the current swap chain is retired by the create call even when it fails, so a failure leaves the swap chain
-        // empty (isValid() false, needsResize() true) and a later call can rebuild it.
+        // vkCreateSwapchainKHR retires oldSwapchain even on failure. Leave the active handle empty for retry.
+        // Deferred retirement keeps the old views until all replacements exist. On failure, retain both sets
+        // because pending work may still reference them.
+        const bool keep = desc.deferRetiredSwapChains;
         resizeAttempted = true;
         attemptedWidth = newWidth;
         attemptedHeight = newHeight;
-        releaseImageViews();
-        textures.clear();
+        if (!keep) {
+            releaseImageViews();
+            textures.clear();
+        }
+
         width = 0;
         height = 0;
 
@@ -2673,7 +2768,12 @@ namespace plume {
         newCreateInfo.imageExtent.width = newWidth;
         newCreateInfo.imageExtent.height = newHeight;
         newCreateInfo.imageArrayLayers = 1;
-        newCreateInfo.imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+        // Only color attachment usage is guaranteed.
+        newCreateInfo.imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | (surfaceCapabilities.supportedUsageFlags & (VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT));
+        const bool grantTransferSource = desc.transferSource && ((surfaceCapabilities.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) != 0);
+        if (grantTransferSource) {
+            newCreateInfo.imageUsage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+        }
         newCreateInfo.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE;
         newCreateInfo.preTransform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
         newCreateInfo.compositeAlpha = pickedAlphaFlag;
@@ -2684,7 +2784,10 @@ namespace plume {
         VkSwapchainKHR newSwapChain = VK_NULL_HANDLE;
         res = vkCreateSwapchainKHR(device->vk, &newCreateInfo, nullptr, &newSwapChain);
         device->noteResult(res);
-        releaseSwapChain();
+        retireSwapChain();
+        if (res != VK_SUCCESS && keep) {
+            leaked = true;
+        }
 
         // Present IDs are local to a swap chain. Reset them even if creation failed.
         currentPresentId = 0;
@@ -2711,34 +2814,52 @@ namespace plume {
         }
 
         if (res != VK_SUCCESS) {
-            vkDestroySwapchainKHR(device->vk, newSwapChain, nullptr);
+            if (keep) {
+                retired.push_back(newSwapChain);
+                leaked = true;
+            }
+            else {
+                vkDestroySwapchainKHR(device->vk, newSwapChain, nullptr);
+            }
+
             return failure(res);
         }
 
         // Assign the swap chain images to the buffer resources.
-        textures.resize(retrievedImageCount);
+        std::vector<VulkanTexture> fresh(retrievedImageCount);
         for (uint32_t i = 0; i < retrievedImageCount; i++) {
-            textures[i] = VulkanTexture(device, images[i]);
-            textures[i].desc.dimension = RenderTextureDimension::TEXTURE_2D;
-            textures[i].desc.format = desc.format;
-            textures[i].desc.width = newWidth;
-            textures[i].desc.height = newHeight;
-            textures[i].desc.depth = 1;
-            textures[i].desc.mipLevels = 1;
-            textures[i].desc.arraySize = 1;
-            textures[i].desc.flags = RenderTextureFlag::RENDER_TARGET;
-            textures[i].fillSubresourceRange();
-            const VkResult viewResult = textures[i].createImageView(pickedSurfaceFormat.format);
+            fresh[i] = VulkanTexture(device, images[i]);
+            fresh[i].desc.dimension = RenderTextureDimension::TEXTURE_2D;
+            fresh[i].desc.format = desc.format;
+            fresh[i].desc.width = newWidth;
+            fresh[i].desc.height = newHeight;
+            fresh[i].desc.depth = 1;
+            fresh[i].desc.mipLevels = 1;
+            fresh[i].desc.arraySize = 1;
+            fresh[i].desc.flags = RenderTextureFlag::RENDER_TARGET;
+            fresh[i].fillSubresourceRange();
+            const VkResult viewResult = fresh[i].createImageView(pickedSurfaceFormat.format);
             if (viewResult != VK_SUCCESS) {
-                releaseImageViews();
-                textures.clear();
-                vkDestroySwapchainKHR(device->vk, newSwapChain, nullptr);
+                if (keep) {
+                    // Retain the partial set alongside the old views.
+                    leakedTextures = std::move(fresh);
+                    retired.push_back(newSwapChain);
+                    leaked = true;
+                }
+                else {
+                    vkDestroySwapchainKHR(device->vk, newSwapChain, nullptr);
+                }
+
                 return failure(viewResult);
             }
         }
 
+        releaseImageViews();
+        textures = std::move(fresh);
         vk = newSwapChain;
         createInfo = newCreateInfo;
+        transferSourceGranted = (newCreateInfo.imageUsage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) != 0;
+        imageUsageGranted = newCreateInfo.imageUsage;
         desc.textureCount = retrievedImageCount;
         width = newWidth;
         height = newHeight;
@@ -2846,6 +2967,272 @@ namespace plume {
         }
 
         return true;
+    }
+
+    RenderAcquireResult VulkanSwapChain::acquireTextureChecked(RenderCommandSemaphore *signalSemaphore, uint32_t *textureIndex, uint64_t timeoutNs) {
+        assert(signalSemaphore != nullptr);
+
+        VulkanCommandSemaphore *interfaceSemaphore = static_cast<VulkanCommandSemaphore *>(signalSemaphore);
+        const VkResult res = vkAcquireNextImageKHR(commandQueue->device->vk, vk, timeoutNs, interfaceSemaphore->vk, VK_NULL_HANDLE, textureIndex);
+        commandQueue->device->noteResult(res);
+
+        RenderAcquireResult result;
+        result.nativeCode = int32_t(res);
+        switch (res) {
+        case VK_SUCCESS:
+            result.status = RenderAcquireStatus::ACQUIRED;
+            break;
+        case VK_SUBOPTIMAL_KHR:
+            result.status = RenderAcquireStatus::SUBOPTIMAL;
+            break;
+        case VK_ERROR_OUT_OF_DATE_KHR:
+            result.status = RenderAcquireStatus::OUT_OF_DATE;
+            break;
+        case VK_TIMEOUT:
+        case VK_NOT_READY:
+            result.status = RenderAcquireStatus::TIMEOUT;
+            break;
+        case VK_ERROR_DEVICE_LOST:
+            result.status = RenderAcquireStatus::DEVICE_LOST;
+            break;
+        default:
+            result.status = RenderAcquireStatus::FAILED;
+            break;
+        }
+
+        // Match the acquire wait stage so the layout transition cannot run before the image is available.
+        if (((result.status == RenderAcquireStatus::ACQUIRED) || (result.status == RenderAcquireStatus::SUBOPTIMAL)) && (*textureIndex < textures.size())) {
+            textures[*textureIndex].barrierStages = RenderBarrierStage::GRAPHICS;
+        }
+
+        return result;
+    }
+
+    bool VulkanSwapChain::presentFencesEnabled() const {
+        return desc.enablePresentFences;
+    }
+
+    VkFence VulkanSwapChain::takePresentFence(VkResult *result) {
+        if (result != nullptr) {
+            *result = VK_SUCCESS;
+        }
+
+        if (!freeFences.empty()) {
+            const VkFence fence = freeFences.back();
+            freeFences.pop_back();
+            return fence;
+        }
+
+        VkFenceCreateInfo fenceInfo = {};
+        fenceInfo.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+        VkFence fence = VK_NULL_HANDLE;
+        const VkResult res = vkCreateFence(commandQueue->device->vk, &fenceInfo, nullptr, &fence);
+        if (res != VK_SUCCESS) {
+            fprintf(stderr, "vkCreateFence failed with error code 0x%X.\n", res);
+            if (result != nullptr) {
+                *result = res;
+            }
+
+            return VK_NULL_HANDLE;
+        }
+
+        return fence;
+    }
+
+    bool VulkanSwapChain::pollPresentFences() {
+        VkDevice device = commandQueue->device->vk;
+        for (size_t i = 0; i < presentFences.size();) {
+            const VkResult status = vkGetFenceStatus(device, presentFences[i].fence);
+            if (status == VK_SUCCESS) {
+                if (vkResetFences(device, 1, &presentFences[i].fence) == VK_SUCCESS) {
+                    freeFences.push_back(presentFences[i].fence);
+                }
+                else {
+                    // Reusing a signaled fence could make the next present appear complete immediately.
+                    unusableFences.push_back(presentFences[i].fence);
+                    markUnproven(presentFences[i].chain != VK_NULL_HANDLE ? presentFences[i].chain : vk);
+                    presentFences.erase(presentFences.begin() + i);
+                    return false;
+                }
+
+                presentFences.erase(presentFences.begin() + i);
+            }
+            else if (status != VK_NOT_READY) {
+                commandQueue->device->noteResult(status);
+                abandonedFences.push_back(presentFences[i].fence);
+                markUnproven(presentFences[i].chain != VK_NULL_HANDLE ? presentFences[i].chain : vk);
+                presentFences.erase(presentFences.begin() + i);
+                return false;
+            }
+            else {
+                i++;
+            }
+        }
+
+        return true;
+    }
+
+    RenderWaitResult VulkanSwapChain::waitPresentsComplete(uint64_t timeoutNs) {
+        RenderWaitResult result;
+        result.status = RenderWaitStatus::SIGNALED;
+        if (presentFences.empty()) {
+            return result;
+        }
+
+        std::vector<VkFence> fences;
+        for (const PresentFence &present : presentFences) {
+            fences.push_back(present.fence);
+        }
+
+        const VkResult res = vkWaitForFences(commandQueue->device->vk, uint32_t(fences.size()), fences.data(), VK_TRUE, timeoutNs);
+        commandQueue->device->noteResult(res);
+        result.nativeCode = int32_t(res);
+        switch (res) {
+        case VK_SUCCESS:
+            // A successful wait cannot compensate for a failed fence query or reset.
+            result.status = pollPresentFences() ? RenderWaitStatus::SIGNALED : RenderWaitStatus::FAILED;
+            break;
+        case VK_TIMEOUT:
+            result.status = RenderWaitStatus::TIMEOUT;
+            break;
+        case VK_ERROR_DEVICE_LOST:
+            result.status = RenderWaitStatus::DEVICE_LOST;
+            break;
+        default:
+            result.status = RenderWaitStatus::FAILED;
+            break;
+        }
+
+        return result;
+    }
+
+    bool VulkanSwapChain::releaseImages(const uint32_t *textureIndices, uint32_t count) {
+        if (!commandQueue->device->capabilities.swapChainMaintenance || (vk == VK_NULL_HANDLE)) {
+            return false;
+        }
+
+        VkReleaseSwapchainImagesInfoEXT releaseInfo = {};
+        releaseInfo.sType = VK_STRUCTURE_TYPE_RELEASE_SWAPCHAIN_IMAGES_INFO_EXT;
+        releaseInfo.swapchain = vk;
+        releaseInfo.imageIndexCount = count;
+        releaseInfo.pImageIndices = textureIndices;
+        const VkResult res = vkReleaseSwapchainImagesEXT(commandQueue->device->vk, &releaseInfo);
+        commandQueue->device->noteResult(res);
+        return res == VK_SUCCESS;
+    }
+
+    void VulkanSwapChain::markUnproven(VkSwapchainKHR chain) {
+        if (std::find(unprovenChains.begin(), unprovenChains.end(), chain) == unprovenChains.end()) {
+            unprovenChains.push_back(chain);
+        }
+    }
+
+    bool VulkanSwapChain::hasUnprovenPresents() const {
+        return !unprovenChains.empty() || !abandonedFences.empty();
+    }
+
+    // Bound the teardown wait. If completion is uncertain, keep the chain and all its resources alive
+    // because the presentation engine may still reference them.
+    bool VulkanSwapChain::destroyPresentFences() {
+        VkDevice device = commandQueue->device->vk;
+        if (leaked) {
+            // A failed deferred resize already prevents safe teardown.
+            presentFences.clear();
+            freeFences.clear();
+            abandonedFences.clear();
+            unusableFences.clear();
+            return false;
+        }
+
+        // Previously recorded device loss rules out further execution.
+        const bool lost = commandQueue->device->isDeviceLost();
+        bool proven = unprovenChains.empty() || lost;
+        if (!presentFences.empty() || !abandonedFences.empty()) {
+            std::vector<VkFence> fences;
+            for (const PresentFence &present : presentFences) {
+                fences.push_back(present.fence);
+            }
+
+            fences.insert(fences.end(), abandonedFences.begin(), abandonedFences.end());
+            const VkResult res = vkWaitForFences(device, uint32_t(fences.size()), fences.data(), VK_TRUE, 5000000000ULL);
+            commandQueue->device->noteResult(res);
+            proven = proven && ((res == VK_SUCCESS) || lost);
+        }
+
+        if (!proven) {
+            fprintf(stderr, "Vulkan swap chain: a present could not be proven complete; its fences, swap chains and surface are left undestroyed.\n");
+            leaked = true;
+        }
+        else {
+            for (const PresentFence &present : presentFences) {
+                vkDestroyFence(device, present.fence, nullptr);
+            }
+
+            for (const VkFence fence : abandonedFences) {
+                vkDestroyFence(device, fence, nullptr);
+            }
+
+            for (const VkFence fence : freeFences) {
+                vkDestroyFence(device, fence, nullptr);
+            }
+
+            for (const VkFence fence : unusableFences) {
+                vkDestroyFence(device, fence, nullptr);
+            }
+        }
+
+        presentFences.clear();
+        freeFences.clear();
+        abandonedFences.clear();
+        unusableFences.clear();
+        return proven;
+    }
+
+    void VulkanSwapChain::retireSwapChain() {
+        if (desc.deferRetiredSwapChains && (vk != VK_NULL_HANDLE)) {
+            retired.push_back(vk);
+            vk = VK_NULL_HANDLE;
+        }
+        else {
+            releaseSwapChain();
+        }
+    }
+
+    size_t VulkanSwapChain::retiredSwapChainCount() const {
+        return retired.size();
+    }
+
+    // Collect in retirement order. Even assumeIdle cannot release a chain with an unresolved present.
+    size_t VulkanSwapChain::collectRetired(bool assumeIdle) {
+        pollPresentFences();
+        size_t destroyed = 0;
+        while (!retired.empty()) {
+            const VkSwapchainKHR chain = retired.front();
+            const bool unproven = std::find(unprovenChains.begin(), unprovenChains.end(), chain) != unprovenChains.end();
+            bool ready = !unproven && assumeIdle;
+            if (!ready && !unproven && desc.enablePresentFences) {
+                ready = true;
+                for (const PresentFence &present : presentFences) {
+                    ready = ready && (present.chain != chain);
+                }
+            }
+
+            if (!ready) {
+                break;
+            }
+
+            for (PresentFence &present : presentFences) {
+                if (present.chain == chain) {
+                    present.chain = VK_NULL_HANDLE;
+                }
+            }
+
+            vkDestroySwapchainKHR(commandQueue->device->vk, chain, nullptr);
+            retired.erase(retired.begin());
+            destroyed++;
+        }
+
+        return destroyed;
     }
 
     void VulkanSwapChain::releaseSwapChain() {
@@ -3009,6 +3396,10 @@ namespace plume {
         if (renderPass != VK_NULL_HANDLE) {
             vkDestroyRenderPass(device->vk, renderPass, nullptr);
         }
+    }
+
+    bool VulkanFramebuffer::isValid() const {
+        return (vk != VK_NULL_HANDLE) && (renderPass != VK_NULL_HANDLE);
     }
 
     uint32_t VulkanFramebuffer::getWidth() const {
@@ -4450,6 +4841,10 @@ namespace plume {
         }
     }
 
+    bool VulkanCommandFence::isValid() const {
+        return vk != VK_NULL_HANDLE;
+    }
+
     VulkanCommandFence::~VulkanCommandFence() {
         if (vk != VK_NULL_HANDLE) {
             vkDestroyFence(device->vk, vk, nullptr);
@@ -4471,6 +4866,10 @@ namespace plume {
             fprintf(stderr, "vkCreateSemaphore failed with error code 0x%X.\n", res);
             return;
         }
+    }
+
+    bool VulkanCommandSemaphore::isValid() const {
+        return vk != VK_NULL_HANDLE;
     }
 
     VulkanCommandSemaphore::~VulkanCommandSemaphore() {
@@ -4541,11 +4940,13 @@ namespace plume {
         submitInfo.pCommandBuffers = commandBuffers.data();
         submitInfo.commandBufferCount = uint32_t(commandBuffers.size());
 
-        const VkPipelineStageFlags waitStages = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+        // Vulkan reads one stage mask per wait semaphore.
+        thread_local std::vector<VkPipelineStageFlags> waitStages;
+        waitStages.assign(waitSemaphoreVector.size(), VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT);
         if (!waitSemaphoreVector.empty()) {
             submitInfo.pWaitSemaphores = waitSemaphoreVector.data();
             submitInfo.waitSemaphoreCount = uint32_t(waitSemaphoreVector.size());
-            submitInfo.pWaitDstStageMask = &waitStages;
+            submitInfo.pWaitDstStageMask = waitStages.data();
         }
 
         if (!signalSemaphoreVector.empty()) {
@@ -4560,8 +4961,10 @@ namespace plume {
         }
 
         // A rejected batch must be recorded again. Undo its tracked barrier changes in reverse order.
+        bool nothingQueued = false;
         const auto refuse = [&](VkResult code)
         {
+            nothingQueued = true;
             for (uint32_t i = commandListCount; i > 0; i--) {
                 VulkanCommandList *list = const_cast<VulkanCommandList *>(static_cast<const VulkanCommandList *>(commandLists[i - 1]));
                 list->undoBarrierTracking();
@@ -4600,6 +5003,7 @@ namespace plume {
 
         RenderSubmitResult result;
         result.nativeCode = int32_t(res);
+        result.nothingQueued = nothingQueued;
         if (interfaceFence != nullptr) {
             // A failed submission never signals the fence, so make any later wait on it report the failure.
             interfaceFence->submitResult.store(res, std::memory_order_relaxed);
@@ -4662,9 +5066,20 @@ namespace plume {
         result.nativeCode = int32_t(res);
         switch (res) {
         case VK_SUCCESS:
-            // Only reset the fence once the wait observed it signaled, so a timed out wait can be retried.
-            vkResetFences(device->vk, 1, &interfaceFence->vk);
-            result.status = RenderWaitStatus::SIGNALED;
+            // A timeout must leave the fence available for retry. A failed reset can leave it signaled,
+            // so fail subsequent waits until a new submission replaces the recorded result.
+            {
+                const VkResult reset = vkResetFences(device->vk, 1, &interfaceFence->vk);
+                device->noteResult(reset);
+                if (reset == VK_SUCCESS) {
+                    result.status = RenderWaitStatus::SIGNALED;
+                }
+                else {
+                    interfaceFence->submitResult.store(reset, std::memory_order_relaxed);
+                    result.nativeCode = int32_t(reset);
+                    result.status = (reset == VK_ERROR_DEVICE_LOST) ? RenderWaitStatus::DEVICE_LOST : RenderWaitStatus::FAILED;
+                }
+            }
             break;
         case VK_TIMEOUT:
             result.status = RenderWaitStatus::TIMEOUT;
@@ -4895,6 +5310,15 @@ namespace plume {
             featuresChain = &presentWaitFeatures;
         }
 
+        // The device extension depends on instance support.
+        VkPhysicalDeviceSwapchainMaintenance1FeaturesEXT swapchainMaintenanceFeatures = {};
+        const bool swapchainMaintenanceFound = renderInterface->surfaceMaintenance1 && supportedOptionalExtensions.find(VK_EXT_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME) != supportedOptionalExtensions.end();
+        if (swapchainMaintenanceFound) {
+            swapchainMaintenanceFeatures.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SWAPCHAIN_MAINTENANCE_1_FEATURES_EXT;
+            swapchainMaintenanceFeatures.pNext = featuresChain;
+            featuresChain = &swapchainMaintenanceFeatures;
+        }
+
         VkPhysicalDeviceRobustness2FeaturesEXT robustnessFeatures = {};
         const bool robustnessFound = supportedOptionalExtensions.find(VK_EXT_ROBUSTNESS_2_EXTENSION_NAME) != supportedOptionalExtensions.end();
         if (robustnessFound) {
@@ -4989,6 +5413,12 @@ namespace plume {
             createDeviceChain = &presentWaitFeatures;
         }
 
+        const bool swapchainMaintenanceSupported = swapchainMaintenanceFound && swapchainMaintenanceFeatures.swapchainMaintenance1;
+        if (swapchainMaintenanceSupported) {
+            swapchainMaintenanceFeatures.pNext = createDeviceChain;
+            createDeviceChain = &swapchainMaintenanceFeatures;
+        }
+
         nullDescriptorSupported = robustnessFeatures.nullDescriptor;
         if (nullDescriptorSupported) {
             robustnessFeatures.pNext = createDeviceChain;
@@ -5073,6 +5503,10 @@ namespace plume {
         }
 
         for (const std::string &extension : supportedOptionalExtensions) {
+            if ((extension == VK_EXT_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME) && !swapchainMaintenanceSupported) {
+                continue;
+            }
+
             enabledExtensions.push_back(extension.c_str());
         }
 
@@ -5167,6 +5601,7 @@ namespace plume {
         capabilities.bufferDeviceAddress = bufferDeviceAddressSupported;
         capabilities.samplerMirrorClampToEdge = supportedOptionalExtensions.find(VK_KHR_SAMPLER_MIRROR_CLAMP_TO_EDGE_EXTENSION_NAME) != supportedOptionalExtensions.end();
         capabilities.presentWait = presentWaitSupported;
+        capabilities.swapChainMaintenance = swapchainMaintenanceSupported;
         capabilities.displayTiming = supportedOptionalExtensions.find(VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME) != supportedOptionalExtensions.end();
         capabilities.maxTextureSize = physicalDeviceProperties.limits.maxImageDimension2D;
         capabilities.preferHDR = memoryHeapSize > (512 * 1024 * 1024);
@@ -5494,6 +5929,17 @@ namespace plume {
     }
 
     void VulkanDevice::release() {
+        if (leakedObjects.load(std::memory_order_relaxed)) {
+            fprintf(stderr, "Vulkan device: objects were left undestroyed, so the device and its allocator are left alive.\n");
+            // A pending submission can still reference the fallback buffer.
+            (void)nullBuffer.release();
+            if (renderInterface != nullptr) {
+                renderInterface->leakedObjects = true;
+            }
+
+            return;
+        }
+
         nullBuffer = nullptr; // force destruction before destroying allocator
 
         if (allocator != VK_NULL_HANDLE) {
@@ -5608,7 +6054,8 @@ namespace plume {
             const std::string extensionName(availableExtensions[i].extensionName);
             missingRequiredExtensions.erase(extensionName);
 
-            if (OptionalInstanceExtensions.find(extensionName) != OptionalInstanceExtensions.end()) {
+            const bool maintenanceExtension = (extensionName == VK_EXT_SURFACE_MAINTENANCE_1_EXTENSION_NAME) || (extensionName == VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME);
+            if ((OptionalInstanceExtensions.find(extensionName) != OptionalInstanceExtensions.end()) || (maintenanceExtension && (options != nullptr) && options->swapChainMaintenance)) {
                 supportedOptionalExtensions.insert(extensionName);
             }
 #       if DLSS_ENABLED
@@ -5638,6 +6085,8 @@ namespace plume {
 
         createInfo.ppEnabledExtensionNames = enabledExtensions.data();
         createInfo.enabledExtensionCount = uint32_t(enabledExtensions.size());
+
+        surfaceMaintenance1 = (supportedOptionalExtensions.find(VK_EXT_SURFACE_MAINTENANCE_1_EXTENSION_NAME) != supportedOptionalExtensions.end()) && (supportedOptionalExtensions.find(VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME) != supportedOptionalExtensions.end());
 
         // Explicit options override the build default for validation.
 #   ifdef VULKAN_VALIDATION_LAYER_ENABLED
@@ -5702,7 +6151,7 @@ namespace plume {
     }
 
     VulkanInterface::~VulkanInterface() {
-        if (instance != nullptr) {
+        if ((instance != nullptr) && !leakedObjects) {
             vkDestroyInstance(instance, nullptr);
         }
     }

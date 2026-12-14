@@ -97,6 +97,7 @@ namespace plume {
         VulkanTexture(VulkanDevice *device, VulkanPool *pool, const RenderTextureDesc &desc);
         VulkanTexture(VulkanDevice *device, VkImage image);
         ~VulkanTexture() override;
+        bool isValid() const override { return vk != VK_NULL_HANDLE; }
         VkResult createImageView(VkFormat format);
         std::unique_ptr<RenderTextureView> createTextureView(const RenderTextureViewDesc &desc) const override;
         void setName(const std::string &name) override;
@@ -110,6 +111,7 @@ namespace plume {
 
         VulkanTextureView(const VulkanTexture *texture, const RenderTextureViewDesc &desc);
         ~VulkanTextureView() override;
+        bool isValid() const override;
     };
 
     struct VulkanAccelerationStructure : RenderAccelerationStructure {
@@ -257,8 +259,22 @@ namespace plume {
         VkPresentModeKHR requiredPresentMode = VK_PRESENT_MODE_FIFO_KHR;
         VkCompositeAlphaFlagBitsKHR pickedAlphaFlag = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
         std::vector<VulkanTexture> textures;
+        std::vector<VulkanTexture> leakedTextures; // Partial replacement retained after resize failure.
         uint64_t currentPresentId = 0;
         bool immediatePresentModeSupported = false;
+        bool transferSourceGranted = false;
+        VkImageUsageFlags imageUsageGranted = 0; // Actual usage flags for the current images.
+        struct PresentFence {
+            VkFence fence = VK_NULL_HANDLE;
+            VkSwapchainKHR chain = VK_NULL_HANDLE;
+        };
+        std::vector<PresentFence> presentFences; // Presents awaiting fence completion.
+        std::vector<VkFence> freeFences;         // Reset and ready for reuse.
+        std::vector<VkFence> abandonedFences;    // Completion unknown. These may never signal.
+        std::vector<VkFence> unusableFences;     // Reset failed. Never reuse these fences.
+        std::vector<VkSwapchainKHR> unprovenChains; // Unresolved presents block collection even with assumeIdle.
+        bool leaked = false;                     // Pending work may still reference the retained resources.
+        std::vector<VkSwapchainKHR> retired;     // Oldest first.
         bool mailboxPresentModeSupported = false;
 
         VulkanSwapChain(VulkanCommandQueue *commandQueue, const RenderSwapChainDesc &desc);
@@ -269,6 +285,18 @@ namespace plume {
         RenderWaitResult wait(uint64_t timeoutNs) override;
         bool resize() override;
         RenderResizeResult resizeChecked();
+        RenderWaitResult waitPresentIdle();
+        bool presentFencesEnabled() const;
+        RenderWaitResult waitPresentsComplete(uint64_t timeoutNs);
+        bool pollPresentFences(); // Stop at the first query or reset failure and block collection of that chain.
+        bool releaseImages(const uint32_t *textureIndices, uint32_t count);
+        VkFence takePresentFence(VkResult *result = nullptr);
+        bool destroyPresentFences();
+        void markUnproven(VkSwapchainKHR chain);
+        bool hasUnprovenPresents() const;
+        size_t retiredSwapChainCount() const;
+        size_t collectRetired(bool assumeIdle);
+        void retireSwapChain();
         RenderResizeResult resizeInternal(bool legacy);
         bool resizeAttempted = false; // True once resizeInternal reaches swap chain creation.
         uint32_t attemptedWidth = 0;
@@ -282,6 +310,7 @@ namespace plume {
         RenderTexture *getTexture(uint32_t textureIndex) override;
         uint32_t getTextureCount() const override;
         bool acquireTexture(RenderCommandSemaphore *signalSemaphore, uint32_t *textureIndex) override;
+        RenderAcquireResult acquireTextureChecked(RenderCommandSemaphore *signalSemaphore, uint32_t *textureIndex, uint64_t timeoutNs) override;
         RenderWindow getWindow() const override;
         bool isEmpty() const override;
         uint32_t getRefreshRate() const override;
@@ -303,6 +332,7 @@ namespace plume {
 
         VulkanFramebuffer(VulkanDevice *device, const RenderFramebufferDesc &desc);
         ~VulkanFramebuffer() override;
+        bool isValid() const override;
         uint32_t getWidth() const override;
         uint32_t getHeight() const override;
         bool contains(const VulkanTexture *attachment) const;
@@ -324,6 +354,8 @@ namespace plume {
         VkCommandBuffer vk = VK_NULL_HANDLE;
         VkCommandPool commandPool = VK_NULL_HANDLE;
         VulkanCommandQueue *queue = nullptr;
+
+        bool isValid() const override { return (vk != VK_NULL_HANDLE) && (commandPool != VK_NULL_HANDLE); }
         const VulkanFramebuffer *targetFramebuffer = nullptr;
         const VulkanPipelineLayout *activeComputePipelineLayout = nullptr;
         const VulkanPipelineLayout *activeGraphicsPipelineLayout = nullptr;
@@ -429,6 +461,7 @@ namespace plume {
 
         VulkanCommandFence(VulkanDevice *device);
         ~VulkanCommandFence() override;
+        bool isValid() const override;
     };
 
     struct VulkanCommandSemaphore : RenderCommandSemaphore {
@@ -437,6 +470,7 @@ namespace plume {
 
         VulkanCommandSemaphore(VulkanDevice *device);
         ~VulkanCommandSemaphore() override;
+        bool isValid() const override;
     };
 
     struct VulkanCommandQueue : RenderCommandQueue {
@@ -497,6 +531,8 @@ namespace plume {
         bool nullDescriptorSupported = false;
         VkFormat depth24Stencil8Format = VK_FORMAT_D32_SFLOAT_S8_UINT; // Fallback for devices without D24_UNORM_S8_UINT.
         std::atomic<bool> deviceLost{ false }; // Latched on VK_ERROR_DEVICE_LOST.
+        std::atomic<bool> leakedObjects{ false }; // Retained swap chain resources keep the device alive.
+        bool hasLeakedObjects() const { return leakedObjects.load(std::memory_order_relaxed); }
 
         VkFormat toVkFormat(RenderFormat format) const;
         VulkanDevice(VulkanInterface *renderInterface, const std::string &preferredDeviceName);
@@ -527,6 +563,7 @@ namespace plume {
         bool isValid() const;
         void noteResult(VkResult result);
         VkResult getDeviceLostReason();
+        bool isDeviceLost() const override { return deviceLost.load(std::memory_order_relaxed); }
         bool beginCapture() override;
         bool endCapture() override;
     };
@@ -535,10 +572,15 @@ namespace plume {
     struct VulkanInterfaceOptions {
         // Require VK_LAYER_KHRONOS_validation in any build. Creation fails if the layer is unavailable.
         bool validationLayer = false;
+        // Request VK_EXT_surface_maintenance1 and VK_KHR_get_surface_capabilities2 when available.
+        // VK_EXT_swapchain_maintenance1 needs both for present fences and image release.
+        bool swapChainMaintenance = false;
     };
 
     struct VulkanInterface : RenderInterface {
         bool validationLayerEnabled = false;
+        bool leakedObjects = false; // Retained devices keep the instance alive.
+        bool surfaceMaintenance1 = false; // Both instance extensions are enabled.
         std::string refusal; // Reason for rejecting a requested option.
         VkInstance instance = VK_NULL_HANDLE;
         VkApplicationInfo appInfo = {};
