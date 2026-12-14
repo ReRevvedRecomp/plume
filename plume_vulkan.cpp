@@ -1607,7 +1607,7 @@ namespace plume {
         pipelineInfo.layout = pipelineLayout->vk;
         pipelineInfo.stage = stageInfo;
 
-        VkResult res = vkCreateComputePipelines(device->vk, VK_NULL_HANDLE, 1, &pipelineInfo, nullptr, &vk);
+        VkResult res = vkCreateComputePipelines(device->vk, device->pipelineCache, 1, &pipelineInfo, nullptr, &vk);
         if (res != VK_SUCCESS) {
             fprintf(stderr, "vkCreateComputePipelines failed with error code 0x%X.\n", res);
             return;
@@ -1885,7 +1885,7 @@ namespace plume {
         pipelineInfo.layout = pipelineLayout->vk;
         pipelineInfo.renderPass = renderPass;
 
-        VkResult res = vkCreateGraphicsPipelines(device->vk, VK_NULL_HANDLE, 1, &pipelineInfo, nullptr, &vk);
+        VkResult res = vkCreateGraphicsPipelines(device->vk, device->pipelineCache, 1, &pipelineInfo, nullptr, &vk);
         if (res != VK_SUCCESS) {
             fprintf(stderr, "vkCreateGraphicsPipelines failed with error code 0x%X.\n", res);
             return;
@@ -2091,7 +2091,7 @@ namespace plume {
 
         this->descriptorSetCount = uint32_t(pipelineLayout->descriptorSetLayouts.size());
 
-        VkResult res = vkCreateRayTracingPipelinesKHR(device->vk, VK_NULL_HANDLE, VK_NULL_HANDLE, 1, &pipelineInfo, nullptr, &vk);
+        VkResult res = vkCreateRayTracingPipelinesKHR(device->vk, VK_NULL_HANDLE, device->pipelineCache, 1, &pipelineInfo, nullptr, &vk);
         if (res != VK_SUCCESS) {
             fprintf(stderr, "vkCreateRayTracingPipelinesKHR failed with error code 0x%X.\n", res);
             return;
@@ -5581,6 +5581,15 @@ namespace plume {
             return;
         }
 
+        // Pipeline creation can proceed without a cache.
+        VkPipelineCacheCreateInfo pipelineCacheInfo = {};
+        pipelineCacheInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO;
+        res = vkCreatePipelineCache(vk, &pipelineCacheInfo, nullptr, &pipelineCache);
+        if (res != VK_SUCCESS) {
+            fprintf(stderr, "vkCreatePipelineCache failed with error code 0x%X.\n", res);
+            pipelineCache = VK_NULL_HANDLE;
+        }
+
         // Find the biggest device local memory available on the device.
         VkDeviceSize memoryHeapSize = 0;
         const VkPhysicalDeviceMemoryProperties *memoryProps = nullptr;
@@ -5956,6 +5965,11 @@ namespace plume {
 
         nullBuffer = nullptr; // force destruction before destroying allocator
 
+        if (pipelineCache != VK_NULL_HANDLE) {
+            vkDestroyPipelineCache(vk, pipelineCache, nullptr);
+            pipelineCache = VK_NULL_HANDLE;
+        }
+
         if (allocator != VK_NULL_HANDLE) {
             vmaDestroyAllocator(allocator);
             allocator = VK_NULL_HANDLE;
@@ -5980,6 +5994,74 @@ namespace plume {
     VkResult VulkanDevice::getDeviceLostReason() {
         // Track returned errors because querying an unused object can succeed after device loss.
         return deviceLost.load(std::memory_order_relaxed) ? VK_ERROR_DEVICE_LOST : VK_SUCCESS;
+    }
+
+    bool VulkanDevice::getPipelineCacheData(std::vector<uint8_t> &data) {
+        data.clear();
+        if ((pipelineCache == VK_NULL_HANDLE) || isDeviceLost()) {
+            return false;
+        }
+
+        // Concurrent pipeline creation can grow the cache between calls and cause VK_INCOMPLETE.
+        for (int attempt = 0; attempt < 4; attempt++) {
+            size_t size = 0;
+            VkResult res = vkGetPipelineCacheData(vk, pipelineCache, &size, nullptr);
+            noteResult(res);
+            if (res != VK_SUCCESS) {
+                fprintf(stderr, "vkGetPipelineCacheData failed with error code 0x%X.\n", res);
+                return false;
+            }
+
+            data.resize(size);
+            res = vkGetPipelineCacheData(vk, pipelineCache, &size, data.data());
+            noteResult(res);
+            if (res == VK_SUCCESS) {
+                data.resize(size);
+                return !data.empty();
+            }
+
+            if (res != VK_INCOMPLETE) {
+                fprintf(stderr, "vkGetPipelineCacheData failed with error code 0x%X.\n", res);
+                break;
+            }
+        }
+
+        data.clear();
+        return false;
+    }
+
+    bool VulkanDevice::seedPipelineCache(const void *data, size_t size) {
+        if ((vk == VK_NULL_HANDLE) || (data == nullptr) || (size == 0) || isDeviceLost()) {
+            return false;
+        }
+
+        // A mismatched device header can yield an empty cache without an error.
+        VkPipelineCacheCreateInfo seedInfo = {};
+        seedInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO;
+        seedInfo.initialDataSize = size;
+        seedInfo.pInitialData = data;
+        VkPipelineCache seed = VK_NULL_HANDLE;
+        VkResult res = vkCreatePipelineCache(vk, &seedInfo, nullptr, &seed);
+        noteResult(res);
+        if (res != VK_SUCCESS) {
+            fprintf(stderr, "vkCreatePipelineCache failed with error code 0x%X.\n", res);
+            return false;
+        }
+
+        if (pipelineCache == VK_NULL_HANDLE) {
+            pipelineCache = seed;
+            return true;
+        }
+
+        res = vkMergePipelineCaches(vk, pipelineCache, 1, &seed);
+        noteResult(res);
+        vkDestroyPipelineCache(vk, seed, nullptr);
+        if (res != VK_SUCCESS) {
+            fprintf(stderr, "vkMergePipelineCaches failed with error code 0x%X.\n", res);
+            return false;
+        }
+
+        return true;
     }
 
     bool VulkanDevice::beginCapture() {

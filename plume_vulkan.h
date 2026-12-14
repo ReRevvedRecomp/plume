@@ -520,6 +520,8 @@ namespace plume {
         VkPhysicalDevice physicalDevice = VK_NULL_HANDLE;
         VkPhysicalDeviceProperties physicalDeviceProperties = {};
         VmaAllocator allocator = VK_NULL_HANDLE;
+        // Shared by all pipelines on this device. A null handle disables caching.
+        VkPipelineCache pipelineCache = VK_NULL_HANDLE;
         uint32_t queueFamilyIndices[3] = {};
         std::vector<VulkanQueueFamily> queueFamilies;
         RenderDeviceCapabilities capabilities;
@@ -564,6 +566,8 @@ namespace plume {
         void noteResult(VkResult result);
         VkResult getDeviceLostReason();
         bool isDeviceLost() const override { return deviceLost.load(std::memory_order_relaxed); }
+        bool getPipelineCacheData(std::vector<uint8_t> &data) override;
+        bool seedPipelineCache(const void *data, size_t size) override;
         bool beginCapture() override;
         bool endCapture() override;
     };

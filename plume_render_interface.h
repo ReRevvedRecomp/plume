@@ -298,6 +298,12 @@ namespace plume {
         virtual RenderSampleCounts getSampleCountsSupported(RenderFormat format) const = 0;
         // Reports observed device loss. The default backend implementation returns false.
         virtual bool isDeviceLost() const { return false; }
+        // Vulkan shares one VkPipelineCache across the device. Other backends use the defaults below.
+        // Use the returned bytes only if the read succeeds. A driver may ignore incompatible cache data.
+        virtual bool getPipelineCacheData(std::vector<uint8_t> &data) { data.clear(); return false; }
+        // Validate VkPipelineCacheHeaderVersionOne before seeding from a previous read.
+        // Seed the cache before other threads start creating pipelines.
+        virtual bool seedPipelineCache(const void *data, size_t size) { (void)data; (void)size; return false; }
         virtual bool beginCapture() = 0;
         virtual bool endCapture() = 0;
     };
