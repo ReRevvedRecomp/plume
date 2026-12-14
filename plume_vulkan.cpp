@@ -1307,6 +1307,7 @@ namespace plume {
         VkResult res = vkCreateDescriptorSetLayout(device->vk, &setLayoutInfo, nullptr, &vk);
         if (res != VK_SUCCESS) {
             fprintf(stderr, "vkCreateDescriptorSetLayout failed with error code 0x%X.\n", res);
+            vk = VK_NULL_HANDLE;
             return;
         }
     }
@@ -1325,6 +1326,7 @@ namespace plume {
         VkResult res = vkCreateDescriptorSetLayout(device->vk, &setLayoutInfo, nullptr, &vk);
         if (res != VK_SUCCESS) {
             fprintf(stderr, "vkCreateDescriptorSetLayout failed with error code 0x%X.\n", res);
+            vk = VK_NULL_HANDLE;
             return;
         }
     }
@@ -1480,6 +1482,7 @@ namespace plume {
         VkResult res = vkCreatePipelineLayout(device->vk, &layoutInfo, nullptr, &vk);
         if (res != VK_SUCCESS) {
             fprintf(stderr, "vkCreatePipelineLayout failed with error code 0x%X.\n", res);
+            vk = VK_NULL_HANDLE;
             return;
         }
     }
@@ -2142,6 +2145,10 @@ namespace plume {
         }
 
         setLayout = new VulkanDescriptorSetLayout(device, desc);
+        if (setLayout->vk == VK_NULL_HANDLE) {
+            fprintf(stderr, "Descriptor set creation failed: the descriptor set layout was not created.\n");
+            return;
+        }
 
         descriptorPool = createDescriptorPool(device, typeCounts, desc.lastRangeIsBoundless);
         if (descriptorPool == VK_NULL_HANDLE) {
@@ -2165,6 +2172,7 @@ namespace plume {
         VkResult res = vkAllocateDescriptorSets(device->vk, &allocateInfo, &vk);
         if (res != VK_SUCCESS) {
             fprintf(stderr, "vkAllocateDescriptorSets failed with error code 0x%X.\n", res);
+            vk = VK_NULL_HANDLE;
             return;
         }
     }
@@ -3575,7 +3583,13 @@ namespace plume {
         }
 
         for (VkDescriptorPool pool : rootPools) {
-            vkResetDescriptorPool(queue->device->vk, pool, 0);
+            const VkResult poolResult = vkResetDescriptorPool(queue->device->vk, pool, 0);
+            if (poolResult != VK_SUCCESS) {
+                queue->device->noteResult(poolResult);
+                fprintf(stderr, "vkResetDescriptorPool failed with error code 0x%X.\n", poolResult);
+                recordingResult = poolResult;
+                return;
+            }
         }
 
         VkCommandBufferBeginInfo beginInfo = {};

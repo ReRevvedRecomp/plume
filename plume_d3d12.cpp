@@ -4044,15 +4044,27 @@ namespace plume {
         rootSignatureDesc.NumStaticSamplers = UINT(staticSamplers.size());
 
         // Serialize the root signature.
-        ID3DBlob *signatureBlob;
-        ID3DBlob *errorBlob;
+        ID3DBlob *signatureBlob = nullptr;
+        ID3DBlob *errorBlob = nullptr;
         HRESULT res = D3D12SerializeRootSignature(&rootSignatureDesc, D3D_ROOT_SIGNATURE_VERSION_1_0, &signatureBlob, &errorBlob);
+        if (errorBlob != nullptr) {
+            if (FAILED(res)) {
+                fprintf(stderr, "%s\n", (char *)(errorBlob->GetBufferPointer()));
+            }
+
+            errorBlob->Release();
+        }
+
         if (FAILED(res)) {
-            fprintf(stderr, "%s\n", (char *)(errorBlob->GetBufferPointer()));
+            if (signatureBlob != nullptr) {
+                signatureBlob->Release();
+            }
+
             return;
         }
 
         res = device->d3d->CreateRootSignature(0, signatureBlob->GetBufferPointer(), signatureBlob->GetBufferSize(), IID_PPV_ARGS(&rootSignature));
+        signatureBlob->Release();
         if (FAILED(res)) {
             fprintf(stderr, "CreateRootSignature failed with error code 0x%lX.\n", res);
             return;
