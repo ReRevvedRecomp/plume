@@ -167,6 +167,7 @@ namespace plume {
         BC7_UNORM,
         BC7_UNORM_SRGB,
         R10G10B10A2_UNORM,
+        D24_UNORM_S8_UINT,
         MAX
     };
 
@@ -573,6 +574,7 @@ namespace plume {
     constexpr uint32_t RenderFormatSize(RenderFormat format) {
         switch (format) {
         case RenderFormat::R10G10B10A2_UNORM:
+        case RenderFormat::D24_UNORM_S8_UINT:
             return 4;
         case RenderFormat::R32G32B32A32_TYPELESS:
         case RenderFormat::R32G32B32A32_FLOAT:
@@ -662,6 +664,7 @@ namespace plume {
     constexpr uint32_t RenderFormatBlockWidth(RenderFormat format) {
         switch (format) {
         case RenderFormat::R10G10B10A2_UNORM:
+        case RenderFormat::D24_UNORM_S8_UINT:
             return 1;
         case RenderFormat::R32G32B32A32_TYPELESS:
         case RenderFormat::R32G32B32A32_FLOAT:
@@ -750,6 +753,7 @@ namespace plume {
         case RenderFormat::D16_UNORM:
         case RenderFormat::D32_FLOAT:
         case RenderFormat::D32_FLOAT_S8_UINT:
+        case RenderFormat::D24_UNORM_S8_UINT:
             return true;
         default:
             return false;
@@ -757,7 +761,7 @@ namespace plume {
     }
 
     constexpr bool RenderFormatIsStencil(RenderFormat format) {
-        return format == RenderFormat::D32_FLOAT_S8_UINT;
+        return format == RenderFormat::D32_FLOAT_S8_UINT || format == RenderFormat::D24_UNORM_S8_UINT;
     }
 
     constexpr RenderTextureViewDimension RenderTextureDimensionToView(const RenderTextureDimension dimension) {
@@ -1009,6 +1013,11 @@ namespace plume {
         RenderTextureFlags flags = RenderTextureFlag::NONE;
         bool committed = false;
 
+        // Additional view formats must match the texel size, e.g. RGBA8 for R32_UINT. Check castableFormats first.
+        // Without support, D3D12 and Vulkan leave the native handle unset. Metal ignores the list.
+        const RenderFormat *castableFormats = nullptr;
+        uint32_t castableFormatsCount = 0;
+
         RenderTextureDesc() = default;
 
         static RenderTextureDesc Texture(RenderTextureDimension dimension, uint32_t width, uint32_t height, uint32_t depth, uint32_t mipLevels, uint32_t arraySize, RenderFormat format, RenderTextureFlags flags = RenderTextureFlag::NONE) {
@@ -1099,6 +1108,10 @@ namespace plume {
         uint32_t arraySize = UINT32_MAX;
         uint32_t arrayIndex = 0;
         RenderComponentMapping componentMapping;
+
+        // Use the texture format and set stencilPlane to read stencil as an unsigned integer.
+        // Requires the stencilView capability.
+        bool stencilPlane = false;
 
         RenderTextureViewDesc() = default;
 
@@ -1350,6 +1363,7 @@ namespace plume {
         uint32_t stencilReadMask = 0xFFFFFFFF;
         uint32_t stencilWriteMask = 0xFFFFFFFF;
         uint32_t stencilReference = 0;
+        bool dynamicStencilReferenceEnabled = false;
         RenderStencilFaceDesc stencilFrontFace;
         RenderStencilFaceDesc stencilBackFace;
         RenderMultisampling multisampling;
@@ -1369,6 +1383,14 @@ namespace plume {
         uint32_t inputElementsCount = 0;
         const RenderSpecConstant *specConstants = nullptr;
         uint32_t specConstantsCount = 0;
+
+        // With sampleMaskSupported, bit i masks rasterizer coverage for sample i.
+        // Vulkan repeats the 32-bit mask for samples 32 through 63.
+        uint32_t sampleMask = UINT32_MAX;
+
+        // Use RenderCommandList::setBlendConstants when the device supports dynamicBlendConstants.
+        // With this flag clear, Vulkan uses zero for all four constants.
+        bool dynamicBlendConstantsEnabled = false;
     };
 
     struct RenderRaytracingPipelineLibrarySymbol {
@@ -1523,7 +1545,8 @@ namespace plume {
         }
     };
 
-    // D3D12 only.
+    // On Vulkan, registerSpace selects the shared descriptor set and shaderRegister selects its binding.
+    // D3D12 uses the register space and register directly.
     struct RenderRootDescriptorDesc {
         uint32_t shaderRegister = 0;
         uint32_t registerSpace = 0;
@@ -1685,6 +1708,10 @@ namespace plume {
         const RenderTexture *depthAttachment = nullptr;
         const RenderTextureView *depthAttachmentView = nullptr;
         bool depthAttachmentReadOnly = false;
+
+        // With depthAttachmentReadOnly, make stencil read-only too so a stencilPlane view can be sampled.
+        // D3D12 otherwise protects depth alone. The Vulkan read-only layout covers both planes.
+        bool depthAttachmentStencilReadOnly = false;
 
         RenderFramebufferDesc() = default;
 
@@ -1864,6 +1891,37 @@ namespace plume {
         bool triangleFan = false;
         bool dynamicDepthBias = false;
 
+        bool dynamicStencilReference = false;
+
+        bool sampleMaskSupported = false;
+
+        bool dynamicBlendConstants = false;
+
+        // Views may use any compatible format listed in the texture descriptor.
+        bool castableFormats = false;
+
+        bool stencilView = false;
+
+        // Noncoherent mappings support explicit flush and invalidate operations.
+        bool mappedRangeFlush = false;
+
+        // Only three fixed float border colors are available. On Vulkan, sampling integer or stencil texels
+        // with a float border color and clamp-to-border addressing is undefined.
+        bool samplerBorderColor = false;
+
+        // D3D12SwapChain and VulkanSwapChain expose resizeChecked.
+        bool checkedSwapChainResize = false;
+
+        // Device loss can be queried outside submit, wait and present via ID3D12Device::GetDeviceRemovedReason
+        // or VulkanDevice::getDeviceLostReason.
+        bool deviceLostReporting = false;
+
+        // VulkanInterfaceOptions can override the build default for validation.
+        bool validationLayerSwitch = false;
+
+        // True only for native D24_UNORM_S8_UINT. A wider fallback does not qualify.
+        bool depth24Stencil8 = false;
+
         // UMA.
         bool uma = false;
 
@@ -1877,4 +1935,88 @@ namespace plume {
     struct RenderInterfaceCapabilities {
         RenderShaderFormat shaderFormat = RenderShaderFormat::UNKNOWN;
     };
+
+    // Callers can check required capabilities by name before creating resources.
+    enum class RenderFeature {
+        SAMPLE_MASK,
+        DYNAMIC_BLEND_CONSTANTS,
+        DYNAMIC_STENCIL_REFERENCE,
+        DEPTH24_STENCIL8,
+        SAMPLER_BORDER_COLOR,
+        CASTABLE_FORMATS,
+        STENCIL_VIEW,
+        MAPPED_RANGE_FLUSH,
+        CHECKED_SWAP_CHAIN_RESIZE,
+        DEVICE_LOST_REPORTING,
+        VALIDATION_LAYER_SWITCH
+    };
+
+    inline const char *RenderFeatureName(RenderFeature feature) {
+        switch (feature) {
+        case RenderFeature::SAMPLE_MASK:
+            return "sample mask";
+        case RenderFeature::DYNAMIC_BLEND_CONSTANTS:
+            return "dynamic blend constants";
+        case RenderFeature::DYNAMIC_STENCIL_REFERENCE:
+            return "dynamic stencil reference";
+        case RenderFeature::DEPTH24_STENCIL8:
+            return "24-bit depth with 8-bit stencil";
+        case RenderFeature::SAMPLER_BORDER_COLOR:
+            return "sampler border color";
+        case RenderFeature::CASTABLE_FORMATS:
+            return "castable texture formats";
+        case RenderFeature::STENCIL_VIEW:
+            return "stencil plane view";
+        case RenderFeature::MAPPED_RANGE_FLUSH:
+            return "mapped range flush and invalidate";
+        case RenderFeature::CHECKED_SWAP_CHAIN_RESIZE:
+            return "checked swap chain resize";
+        case RenderFeature::DEVICE_LOST_REPORTING:
+            return "device lost reporting";
+        case RenderFeature::VALIDATION_LAYER_SWITCH:
+            return "validation layer switch";
+        default:
+            return "unknown feature";
+        }
+    }
+
+    inline bool RenderFeatureSupported(const RenderDeviceCapabilities &capabilities, RenderFeature feature) {
+        switch (feature) {
+        case RenderFeature::SAMPLE_MASK:
+            return capabilities.sampleMaskSupported;
+        case RenderFeature::DYNAMIC_BLEND_CONSTANTS:
+            return capabilities.dynamicBlendConstants;
+        case RenderFeature::DYNAMIC_STENCIL_REFERENCE:
+            return capabilities.dynamicStencilReference;
+        case RenderFeature::DEPTH24_STENCIL8:
+            return capabilities.depth24Stencil8;
+        case RenderFeature::SAMPLER_BORDER_COLOR:
+            return capabilities.samplerBorderColor;
+        case RenderFeature::CASTABLE_FORMATS:
+            return capabilities.castableFormats;
+        case RenderFeature::STENCIL_VIEW:
+            return capabilities.stencilView;
+        case RenderFeature::MAPPED_RANGE_FLUSH:
+            return capabilities.mappedRangeFlush;
+        case RenderFeature::CHECKED_SWAP_CHAIN_RESIZE:
+            return capabilities.checkedSwapChainResize;
+        case RenderFeature::DEVICE_LOST_REPORTING:
+            return capabilities.deviceLostReporting;
+        case RenderFeature::VALIDATION_LAYER_SWITCH:
+            return capabilities.validationLayerSwitch;
+        default:
+            return false;
+        }
+    }
+
+    // Returns the first missing feature name or nullptr if all are supported.
+    inline const char *RenderFirstMissingFeature(const RenderDeviceCapabilities &capabilities, const RenderFeature *features, size_t featureCount) {
+        for (size_t i = 0; i < featureCount; i++) {
+            if (!RenderFeatureSupported(capabilities, features[i])) {
+                return RenderFeatureName(features[i]);
+            }
+        }
+
+        return nullptr;
+    }
 };

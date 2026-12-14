@@ -26,6 +26,12 @@ namespace plume {
         virtual void setName(const std::string &name) = 0;
         virtual uint64_t getDeviceAddress() const = 0;
 
+        // Flush host writes before GPU access. For readback, wait for the fence, then invalidate the range before reading GPU writes.
+        // Vulkan copies also need a transfer-write to host-read barrier. UINT64_MAX covers the rest of the buffer.
+        // Both calls succeed without work on coherent memory or when mappedRangeFlush is unavailable.
+        virtual bool flushMappedRange(uint64_t offset = 0, uint64_t size = UINT64_MAX) { (void)offset; (void)size; return true; }
+        virtual bool invalidateMappedRange(uint64_t offset = 0, uint64_t size = UINT64_MAX) { (void)offset; (void)size; return true; }
+
         // Concrete implementation shortcuts.
         inline RenderBufferReference at(uint64_t offset) const {
             return RenderBufferReference(this, offset);
@@ -142,6 +148,11 @@ namespace plume {
         virtual void setScissors(const RenderRect *scissorRects, uint32_t count) = 0;
         virtual void setFramebuffer(const RenderFramebuffer *framebuffer) = 0;
         virtual void setDepthBias(float depthBias, float depthBiasClamp, float slopeScaledDepthBias) = 0;
+        virtual void setStencilReference(uint32_t reference) = 0; // Requires dynamicStencilReferenceEnabled.
+
+        // Pipelines with dynamicBlendConstantsEnabled use RGBA for BLEND_FACTOR and INV_BLEND_FACTOR.
+        // begin() restores (1, 1, 1, 1). Backends without dynamicBlendConstants ignore this call.
+        virtual void setBlendConstants(const float *rgba) { (void)rgba; }
         virtual void clearColor(uint32_t attachmentIndex = 0, RenderColor colorValue = RenderColor(), const RenderRect *clearRects = nullptr, uint32_t clearRectsCount = 0) = 0;
         virtual void clearDepthStencil(bool clearDepth = true, bool clearStencil = true, float depthValue = 1.0f, uint32_t stencilValue = 0, const RenderRect *clearRects = nullptr, uint32_t clearRectsCount = 0) = 0;
         virtual void copyBufferRegion(RenderBufferReference dstBuffer, RenderBufferReference srcBuffer, uint64_t size) = 0;

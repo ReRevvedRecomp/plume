@@ -169,6 +169,8 @@ namespace plume {
             return VK_FORMAT_D32_SFLOAT;
         case RenderFormat::D32_FLOAT_S8_UINT:
             return VK_FORMAT_D32_SFLOAT_S8_UINT;
+        case RenderFormat::D24_UNORM_S8_UINT:
+            return VK_FORMAT_D24_UNORM_S8_UINT; // Use VulkanDevice::toVkFormat for the device fallback.
         case RenderFormat::R32_FLOAT:
             return VK_FORMAT_R32_SFLOAT;
         case RenderFormat::R32_UINT:
@@ -891,6 +893,8 @@ namespace plume {
             res = vmaCreateBuffer(device->allocator, &bufferInfo, &createInfo, &vk, &allocation, &allocationInfo);
         }
 
+        device->noteResult(res);
+
         if (res != VK_SUCCESS) {
             fprintf(stderr, "vmaCreateBuffer failed with error code 0x%X.\n", res);
             return;
@@ -906,6 +910,7 @@ namespace plume {
     void *VulkanBuffer::map(uint32_t subresource, const RenderRange *readRange) {
         void *data = nullptr;
         VkResult res = vmaMapMemory(device->allocator, allocation, &data);
+        device->noteResult(res);
         if (res != VK_SUCCESS) {
             fprintf(stderr, "vmaMapMemory failed with error code 0x%X.\n", res);
             return nullptr;
@@ -916,6 +921,28 @@ namespace plume {
 
     void VulkanBuffer::unmap(uint32_t subresource, const RenderRange *writtenRange) {
         vmaUnmapMemory(device->allocator, allocation);
+    }
+
+    bool VulkanBuffer::flushMappedRange(uint64_t offset, uint64_t size) {
+        const VkDeviceSize wholeSize = (size == UINT64_MAX) ? VK_WHOLE_SIZE : VkDeviceSize(size);
+        const VkResult res = vmaFlushAllocation(device->allocator, allocation, offset, wholeSize);
+        device->noteResult(res);
+        if (res != VK_SUCCESS) {
+            fprintf(stderr, "vmaFlushAllocation failed with error code 0x%X.\n", res);
+        }
+
+        return res == VK_SUCCESS;
+    }
+
+    bool VulkanBuffer::invalidateMappedRange(uint64_t offset, uint64_t size) {
+        const VkDeviceSize wholeSize = (size == UINT64_MAX) ? VK_WHOLE_SIZE : VkDeviceSize(size);
+        const VkResult res = vmaInvalidateAllocation(device->allocator, allocation, offset, wholeSize);
+        device->noteResult(res);
+        if (res != VK_SUCCESS) {
+            fprintf(stderr, "vmaInvalidateAllocation failed with error code 0x%X.\n", res);
+        }
+
+        return res == VK_SUCCESS;
     }
 
     std::unique_ptr<RenderBufferFormattedView> VulkanBuffer::createBufferFormattedView(RenderFormat format) {
@@ -976,7 +1003,7 @@ namespace plume {
         VkImageCreateInfo imageInfo = {};
         imageInfo.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
         imageInfo.imageType = toImageType(desc.dimension);
-        imageInfo.format = toVk(desc.format);
+        imageInfo.format = device->toVkFormat(desc.format);
         imageInfo.extent.width = uint32_t(desc.width);
         imageInfo.extent.height = desc.height;
         imageInfo.extent.depth = desc.depth;
@@ -999,6 +1026,49 @@ namespace plume {
             imageInfo.flags |= VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
         }
 
+        std::vector<VkFormat> formatListFormats;
+        VkImageFormatListCreateInfo formatList = {};
+        if (desc.castableFormatsCount > 0) {
+            if (!device->capabilities.castableFormats) {
+                fprintf(stderr, "Castable texture formats are not supported by this device.\n");
+                return;
+            }
+
+            assert(desc.castableFormats != nullptr);
+
+            // Reject depth and block-compressed formats before matching uncompressed color formats by texel size.
+            for (uint32_t i = 0; i < desc.castableFormatsCount; i++) {
+                const RenderFormat castable = desc.castableFormats[i];
+                if (castable == desc.format) {
+                    continue;
+                }
+
+                if (RenderFormatIsDepth(desc.format) || RenderFormatIsDepth(castable)) {
+                    fprintf(stderr, "Castable texture formats cannot name a depth format other than the texture's own.\n");
+                    return;
+                }
+
+                if ((RenderFormatBlockWidth(desc.format) != 1) || (RenderFormatBlockWidth(castable) != 1) || (RenderFormatSize(desc.format) != RenderFormatSize(castable))) {
+                    fprintf(stderr, "Castable texture formats must be uncompressed formats with the texture format's texel size.\n");
+                    return;
+                }
+            }
+
+            imageInfo.flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
+            formatListFormats.push_back(imageInfo.format);
+            for (uint32_t i = 0; i < desc.castableFormatsCount; i++) {
+                const VkFormat castable = device->toVkFormat(desc.castableFormats[i]);
+                if (std::find(formatListFormats.begin(), formatListFormats.end(), castable) == formatListFormats.end()) {
+                    formatListFormats.push_back(castable);
+                }
+            }
+
+            formatList.sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO;
+            formatList.viewFormatCount = uint32_t(formatListFormats.size());
+            formatList.pViewFormats = formatListFormats.data();
+            imageInfo.pNext = &formatList;
+        }
+
         imageFormat = imageInfo.format;
         fillSubresourceRange();
 
@@ -1011,6 +1081,7 @@ namespace plume {
         }
 
         VkResult res = vmaCreateImage(device->allocator, &imageInfo, &createInfo, &vk, &allocation, &allocationInfo);
+        device->noteResult(res);
         if (res != VK_SUCCESS) {
             fprintf(stderr, "vmaCreateImage failed with error code 0x%X.\n", res);
             return;
@@ -1037,7 +1108,7 @@ namespace plume {
         }
     }
     
-    void VulkanTexture::createImageView(VkFormat format) {
+    VkResult VulkanTexture::createImageView(VkFormat format) {
         VkImageView view = VK_NULL_HANDLE;
         VkImageViewCreateInfo viewInfo = {};
         viewInfo.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
@@ -1051,10 +1122,12 @@ namespace plume {
         viewInfo.subresourceRange = imageSubresourceRange;
         
         VkResult res = vkCreateImageView(device->vk, &viewInfo, nullptr, &imageView);
+        device->noteResult(res);
         if (res != VK_SUCCESS) {
             fprintf(stderr, "vkCreateImageView failed with error code 0x%X.\n", res);
-            return;
         }
+
+        return res;
     }
 
     std::unique_ptr<RenderTextureView> VulkanTexture::createTextureView(const RenderTextureViewDesc &desc) const {
@@ -1090,18 +1163,34 @@ namespace plume {
         viewInfo.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
         viewInfo.image = texture->vk;
         viewInfo.viewType = toImageViewType(desc.dimension, arraySize);
-        viewInfo.format = toVk(desc.format);
+        viewInfo.format = texture->device->toVkFormat(desc.format);
         viewInfo.components.r = toVk(desc.componentMapping.r);
         viewInfo.components.g = toVk(desc.componentMapping.g);
         viewInfo.components.b = toVk(desc.componentMapping.b);
         viewInfo.components.a = toVk(desc.componentMapping.a);
-        viewInfo.subresourceRange.aspectMask = toViewAspectFlags(texture->desc.flags);
+        viewInfo.subresourceRange.aspectMask = desc.stencilPlane ? VK_IMAGE_ASPECT_STENCIL_BIT : toViewAspectFlags(texture->desc.flags);
         viewInfo.subresourceRange.baseMipLevel = desc.mipSlice;
         viewInfo.subresourceRange.levelCount = mipLevels;
         viewInfo.subresourceRange.baseArrayLayer = desc.arrayIndex;
         viewInfo.subresourceRange.layerCount = arraySize;
 
+        // Restrict the view to usages supported by its format.
+        VkImageViewUsageCreateInfo viewUsage = {};
+        if (!desc.stencilPlane && (texture->imageFormat != VK_FORMAT_UNDEFINED) && (viewInfo.format != texture->imageFormat)) {
+            VkFormatProperties formatProperties = {};
+            vkGetPhysicalDeviceFormatProperties(texture->device->physicalDevice, viewInfo.format, &formatProperties);
+            const VkFormatFeatureFlags features = (texture->desc.textureArrangement == RenderTextureArrangement::ROW_MAJOR) ? formatProperties.linearTilingFeatures : formatProperties.optimalTilingFeatures;
+            VkImageUsageFlags usage = 0;
+            usage |= (features & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT) ? VK_IMAGE_USAGE_SAMPLED_BIT : 0;
+            usage |= ((texture->desc.flags & RenderTextureFlag::RENDER_TARGET) && (features & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT)) ? VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT : 0;
+            usage |= ((texture->desc.flags & RenderTextureFlag::STORAGE) && (features & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT)) ? VK_IMAGE_USAGE_STORAGE_BIT : 0;
+            viewUsage.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO;
+            viewUsage.usage = usage;
+            viewInfo.pNext = &viewUsage;
+        }
+
         VkResult res = vkCreateImageView(texture->device->vk, &viewInfo, nullptr, &vk);
+        texture->device->noteResult(res);
         if (res != VK_SUCCESS) {
             fprintf(stderr, "vkCreateImageView failed with error code 0x%X.\n", res);
             return;
@@ -1217,6 +1306,24 @@ namespace plume {
         }
     }
 
+    VulkanDescriptorSetLayout::VulkanDescriptorSetLayout(VulkanDevice *device, const std::vector<VkDescriptorSetLayoutBinding> &bindings) {
+        assert(device != nullptr);
+
+        this->device = device;
+        setBindings = bindings;
+
+        VkDescriptorSetLayoutCreateInfo setLayoutInfo = {};
+        setLayoutInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+        setLayoutInfo.pBindings = !setBindings.empty() ? setBindings.data() : nullptr;
+        setLayoutInfo.bindingCount = uint32_t(setBindings.size());
+
+        VkResult res = vkCreateDescriptorSetLayout(device->vk, &setLayoutInfo, nullptr, &vk);
+        if (res != VK_SUCCESS) {
+            fprintf(stderr, "vkCreateDescriptorSetLayout failed with error code 0x%X.\n", res);
+            return;
+        }
+    }
+
     VulkanDescriptorSetLayout::~VulkanDescriptorSetLayout() {
         if (vk != VK_NULL_HANDLE) {
             vkDestroyDescriptorSetLayout(device->vk, vk, nullptr);
@@ -1259,7 +1366,107 @@ namespace plume {
         for (uint32_t i = 0; i < desc.descriptorSetDescsCount; i++) {
             VulkanDescriptorSetLayout *setLayout = new VulkanDescriptorSetLayout(device, desc.descriptorSetDescs[i]);
             descriptorSetLayouts.emplace_back(setLayout);
-            setLayoutHandles.emplace_back(setLayout->vk);
+        }
+
+        // All root descriptors share one set after the regular sets. Empty layouts fill any gaps.
+        // The shader register selects the binding. Each dynamic offset is supplied at bind time.
+        if (desc.rootDescriptorDescsCount > 0) {
+            assert(desc.rootDescriptorDescs != nullptr);
+
+            rootSetIndex = desc.rootDescriptorDescs[0].registerSpace;
+            std::vector<VkDescriptorSetLayoutBinding> rootBindings;
+            for (uint32_t i = 0; i < desc.rootDescriptorDescsCount; i++) {
+                const RenderRootDescriptorDesc &rootDesc = desc.rootDescriptorDescs[i];
+                const char *problem = nullptr;
+                if (rootDesc.registerSpace != rootSetIndex) {
+                    problem = "root descriptors must all use one register space";
+                }
+                else if (rootSetIndex < desc.descriptorSetDescsCount) {
+                    problem = "the root descriptor register space is the index of a regular descriptor set";
+                }
+                else if (rootSetIndex >= device->physicalDeviceProperties.limits.maxBoundDescriptorSets) {
+                    problem = "the root descriptor register space exceeds maxBoundDescriptorSets";
+                }
+                else if ((rootDesc.type != RenderRootDescriptorType::CONSTANT_BUFFER) && (rootDesc.type != RenderRootDescriptorType::SHADER_RESOURCE) && (rootDesc.type != RenderRootDescriptorType::UNORDERED_ACCESS)) {
+                    problem = "invalid root descriptor type";
+                }
+                else {
+                    for (const VkDescriptorSetLayoutBinding &other : rootBindings) {
+                        if (other.binding == rootDesc.shaderRegister) {
+                            problem = "two root descriptors use one shader register";
+                        }
+                    }
+                }
+
+                if (problem != nullptr) {
+                    fprintf(stderr, "Pipeline layout creation failed: %s.\n", problem);
+                    return;
+                }
+
+                VkDescriptorSetLayoutBinding binding = {};
+                binding.binding = rootDesc.shaderRegister;
+                binding.descriptorCount = 1;
+                binding.stageFlags = VK_SHADER_STAGE_ALL;
+                binding.descriptorType = (rootDesc.type == RenderRootDescriptorType::CONSTANT_BUFFER) ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC : VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC;
+                rootBindings.emplace_back(binding);
+
+                RootDescriptor rootDescriptor;
+                rootDescriptor.binding = rootDesc.shaderRegister;
+                rootDescriptor.type = rootDesc.type;
+                rootDescriptors.emplace_back(rootDescriptor);
+            }
+
+            uint32_t dynamicUniform = 0, dynamicStorage = 0, regularUniform = 0, regularStorage = 0, regularAll = 0;
+            for (const RootDescriptor &rootDescriptor : rootDescriptors) {
+                (rootDescriptor.type == RenderRootDescriptorType::CONSTANT_BUFFER ? dynamicUniform : dynamicStorage)++;
+            }
+
+            for (uint32_t i = 0; i < desc.descriptorSetDescsCount; i++) {
+                for (uint32_t j = 0; j < desc.descriptorSetDescs[i].descriptorRangesCount; j++) {
+                    const RenderDescriptorRange &range = desc.descriptorSetDescs[i].descriptorRanges[j];
+
+                    // The update-after-bind range counts against separate limits.
+                    if (desc.descriptorSetDescs[i].lastRangeIsBoundless && (j + 1 == desc.descriptorSetDescs[i].descriptorRangesCount)) {
+                        continue;
+                    }
+
+                    regularAll += range.count;
+                    if (range.type == RenderDescriptorRangeType::CONSTANT_BUFFER) {
+                        regularUniform += range.count;
+                    }
+                    else if ((range.type == RenderDescriptorRangeType::STRUCTURED_BUFFER) || (range.type == RenderDescriptorRangeType::READ_WRITE_STRUCTURED_BUFFER) || (range.type == RenderDescriptorRangeType::BYTE_ADDRESS_BUFFER) || (range.type == RenderDescriptorRangeType::READ_WRITE_BYTE_ADDRESS_BUFFER)) {
+                        regularStorage += range.count;
+                    }
+                }
+            }
+
+            const VkPhysicalDeviceLimits &limits = device->physicalDeviceProperties.limits;
+            if ((dynamicUniform > limits.maxDescriptorSetUniformBuffersDynamic) || (dynamicUniform > limits.maxDescriptorSetUniformBuffers) || (regularUniform + dynamicUniform > limits.maxPerStageDescriptorUniformBuffers) ||
+                (dynamicStorage > limits.maxDescriptorSetStorageBuffersDynamic) || (dynamicStorage > limits.maxDescriptorSetStorageBuffers) || (regularStorage + dynamicStorage > limits.maxPerStageDescriptorStorageBuffers) || (regularAll + dynamicUniform + dynamicStorage > limits.maxPerStageResources)) {
+                fprintf(stderr, "Pipeline layout creation failed: %u uniform and %u storage root descriptors exceed the device's descriptor limits.\n", dynamicUniform, dynamicStorage);
+                return;
+            }
+
+            for (RootDescriptor &rootDescriptor : rootDescriptors) {
+                for (const RootDescriptor &other : rootDescriptors) {
+                    rootDescriptor.dynamicIndex += (other.binding < rootDescriptor.binding) ? 1 : 0;
+                }
+            }
+
+            for (uint32_t i = desc.descriptorSetDescsCount; i < rootSetIndex; i++) {
+                descriptorSetLayouts.emplace_back(new VulkanDescriptorSetLayout(device, RenderDescriptorSetDesc()));
+            }
+
+            descriptorSetLayouts.emplace_back(new VulkanDescriptorSetLayout(device, rootBindings));
+        }
+
+        for (size_t i = 0; i < descriptorSetLayouts.size(); i++) {
+            if (descriptorSetLayouts[i]->vk == VK_NULL_HANDLE) {
+                fprintf(stderr, "Pipeline layout creation failed: descriptor set layout %zu was not created.\n", i);
+                return;
+            }
+
+            setLayoutHandles.emplace_back(descriptorSetLayouts[i]->vk);
         }
 
         layoutInfo.pSetLayouts = !setLayoutHandles.empty() ? setLayoutHandles.data() : nullptr;
@@ -1504,6 +1711,8 @@ namespace plume {
             renderTargetCount = 1;
         }
 
+        viewportCount = renderTargetCount;
+
         VkPipelineViewportStateCreateInfo viewportState = {};
         viewportState.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO;
         viewportState.viewportCount = renderTargetCount;
@@ -1562,6 +1771,12 @@ namespace plume {
         multisampling.rasterizationSamples = VkSampleCountFlagBits(desc.multisampling.sampleCount);
         multisampling.alphaToCoverageEnable = desc.alphaToCoverageEnabled;
 
+        // A null mask enables all samples. For 64 samples, Vulkan needs two 32-bit words.
+        const VkSampleMask sampleMask[2] = { desc.sampleMask, desc.sampleMask };
+        if (desc.sampleMask != UINT32_MAX) {
+            multisampling.pSampleMask = sampleMask;
+        }
+
         thread_local std::vector<VkPipelineColorBlendAttachmentState> colorBlendAttachments;
         colorBlendAttachments.clear();
 
@@ -1615,6 +1830,17 @@ namespace plume {
         dynamicStates.emplace_back(VK_DYNAMIC_STATE_VIEWPORT);
         dynamicStates.emplace_back(VK_DYNAMIC_STATE_SCISSOR);
 
+        if (desc.dynamicStencilReferenceEnabled) {
+            dynamicStates.emplace_back(VK_DYNAMIC_STATE_STENCIL_REFERENCE);
+            dynamicStencilReference = true;
+        }
+        stencilReference = desc.stencilReference;
+
+        if (desc.dynamicBlendConstantsEnabled) {
+            dynamicStates.emplace_back(VK_DYNAMIC_STATE_BLEND_CONSTANTS);
+            dynamicBlendConstants = true;
+        }
+
         if (desc.dynamicDepthBiasEnabled) {
             dynamicStates.emplace_back(VK_DYNAMIC_STATE_DEPTH_BIAS);
         }
@@ -1630,7 +1856,7 @@ namespace plume {
             renderTargetFormats[i] = toVk(desc.renderTargetFormat[i]);
         }
 
-        renderPass = createRenderPass(device, renderTargetFormats.data(), desc.renderTargetCount, toVk(desc.depthTargetFormat), VkSampleCountFlagBits(desc.multisampling.sampleCount));
+        renderPass = createRenderPass(device, renderTargetFormats.data(), desc.renderTargetCount, device->toVkFormat(desc.depthTargetFormat), VkSampleCountFlagBits(desc.multisampling.sampleCount));
         if (renderPass == VK_NULL_HANDLE) {
             return;
         }
@@ -2307,6 +2533,8 @@ namespace plume {
             res = vkQueuePresentKHR(commandQueue->queue->vk, &presentInfo);
         }
 
+        commandQueue->device->noteResult(res);
+
         RenderPresentResult result;
         result.nativeCode = int32_t(res);
         switch (res) {
@@ -2340,6 +2568,7 @@ namespace plume {
         result.status = RenderWaitStatus::SIGNALED;
         if (currentPresentId >= desc.maxFrameLatency) {
             const VkResult res = vkWaitForPresentKHR(commandQueue->device->vk, vk, currentPresentId - (desc.maxFrameLatency - 1), timeoutNs);
+            commandQueue->device->noteResult(res);
             result.nativeCode = int32_t(res);
             switch (res) {
             case VK_SUCCESS:
@@ -2361,47 +2590,158 @@ namespace plume {
     }
 
     bool VulkanSwapChain::resize() {
-        getWindowSize(width, height);
-
-        // Don't recreate the swap chain at all if the window doesn't have a valid size.
-        if ((width == 0) || (height == 0)) {
-            return false;
+        uint32_t windowWidth = 0;
+        uint32_t windowHeight = 0;
+        getWindowSize(windowWidth, windowHeight);
+        const RenderResizeResult result = resizeInternal(true);
+        if ((result.status == RenderResizeStatus::FAILED || result.status == RenderResizeStatus::DEVICE_LOST) && resizeAttempted) {
+            // resize() reports the attempted extent even if creation failed.
+            width = attemptedWidth;
+            height = attemptedHeight;
+        }
+        else if ((result.status == RenderResizeStatus::ZERO_AREA) && ((windowWidth == 0) || (windowHeight == 0))) {
+            // Preserve both dimensions so needsResize() stays false while the window is minimized.
+            width = windowWidth;
+            height = windowHeight;
         }
 
-        // Destroy any image view references to the current swap chain.
-        releaseImageViews();
+        return result.status == RenderResizeStatus::RESIZED;
+    }
+
+    bool VulkanSwapChain::isValid() const {
+        return (vk != VK_NULL_HANDLE) && !textures.empty();
+    }
+
+    RenderResizeResult VulkanSwapChain::resizeChecked() {
+        return resizeInternal(false);
+    }
+
+    // Only resizeChecked() rejects a zero clamped extent before retiring the current swap chain.
+    RenderResizeResult VulkanSwapChain::resizeInternal(bool legacy) {
+        resizeAttempted = false;
+        VulkanDevice *device = commandQueue->device;
+        const auto failure = [](VkResult res) {
+            return RenderResizeResult{ (res == VK_ERROR_DEVICE_LOST) ? RenderResizeStatus::DEVICE_LOST : RenderResizeStatus::FAILED, int32_t(res) };
+        };
+
+        // Construction can stop before surface format selection.
+        if ((surface == VK_NULL_HANDLE) || (pickedSurfaceFormat.format == VK_FORMAT_UNDEFINED)) {
+            return failure(VK_ERROR_INITIALIZATION_FAILED);
+        }
+
+        uint32_t newWidth = 0;
+        uint32_t newHeight = 0;
+        getWindowSize(newWidth, newHeight);
+        if ((newWidth == 0) || (newHeight == 0)) {
+            return { RenderResizeStatus::ZERO_AREA, VK_SUCCESS };
+        }
 
         // Query surface capabilities to get the valid extent bounds.
         VkSurfaceCapabilitiesKHR surfaceCapabilities = {};
-        vkGetPhysicalDeviceSurfaceCapabilitiesKHR(commandQueue->device->physicalDevice, surface, &surfaceCapabilities);
+        VkResult res = vkGetPhysicalDeviceSurfaceCapabilitiesKHR(device->physicalDevice, surface, &surfaceCapabilities);
+        device->noteResult(res);
+        if (res != VK_SUCCESS) {
+            fprintf(stderr, "vkGetPhysicalDeviceSurfaceCapabilitiesKHR failed with error code 0x%X.\n", res);
+            return failure(res);
+        }
 
         // Clamp the extent to the surface capabilities' min/max bounds.
         // This is required because the window size may differ from the valid surface extent
         // (e.g., due to window decorations, compositor behavior, or timing issues).
-        width = std::clamp(width, surfaceCapabilities.minImageExtent.width, surfaceCapabilities.maxImageExtent.width);
-        height = std::clamp(height, surfaceCapabilities.minImageExtent.height, surfaceCapabilities.maxImageExtent.height);
+        newWidth = std::clamp(newWidth, surfaceCapabilities.minImageExtent.width, surfaceCapabilities.maxImageExtent.width);
+        newHeight = std::clamp(newHeight, surfaceCapabilities.minImageExtent.height, surfaceCapabilities.maxImageExtent.height);
+        if (!legacy && ((newWidth == 0) || (newHeight == 0))) {
+            return { RenderResizeStatus::ZERO_AREA, VK_SUCCESS };
+        }
 
-        createInfo.sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR;
-        createInfo.surface = surface;
-        createInfo.minImageCount = desc.textureCount;
-        createInfo.imageFormat = pickedSurfaceFormat.format;
-        createInfo.imageColorSpace = pickedSurfaceFormat.colorSpace;
-        createInfo.imageExtent.width = width;
-        createInfo.imageExtent.height = height;
-        createInfo.imageArrayLayers = 1;
-        createInfo.imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
-        createInfo.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE;
-        createInfo.preTransform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
-        createInfo.compositeAlpha = pickedAlphaFlag;
-        createInfo.presentMode = requiredPresentMode;
-        createInfo.clipped = VK_TRUE;
-        createInfo.oldSwapchain = vk;
+        // From here the current swap chain is retired by the create call even when it fails, so a failure leaves the swap chain
+        // empty (isValid() false, needsResize() true) and a later call can rebuild it.
+        resizeAttempted = true;
+        attemptedWidth = newWidth;
+        attemptedHeight = newHeight;
+        releaseImageViews();
+        textures.clear();
+        width = 0;
+        height = 0;
 
-        VkResult res = vkCreateSwapchainKHR(commandQueue->device->vk, &createInfo, nullptr, &vk);
+        VkSwapchainCreateInfoKHR newCreateInfo = {};
+        newCreateInfo.sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR;
+        newCreateInfo.surface = surface;
+        newCreateInfo.minImageCount = desc.textureCount;
+        newCreateInfo.imageFormat = pickedSurfaceFormat.format;
+        newCreateInfo.imageColorSpace = pickedSurfaceFormat.colorSpace;
+        newCreateInfo.imageExtent.width = newWidth;
+        newCreateInfo.imageExtent.height = newHeight;
+        newCreateInfo.imageArrayLayers = 1;
+        newCreateInfo.imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+        newCreateInfo.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        newCreateInfo.preTransform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
+        newCreateInfo.compositeAlpha = pickedAlphaFlag;
+        newCreateInfo.presentMode = requiredPresentMode;
+        newCreateInfo.clipped = VK_TRUE;
+        newCreateInfo.oldSwapchain = vk;
+
+        VkSwapchainKHR newSwapChain = VK_NULL_HANDLE;
+        res = vkCreateSwapchainKHR(device->vk, &newCreateInfo, nullptr, &newSwapChain);
+        device->noteResult(res);
+        releaseSwapChain();
+
+        // Present IDs are local to a swap chain. Reset them even if creation failed.
+        currentPresentId = 0;
         if (res != VK_SUCCESS) {
             fprintf(stderr, "vkCreateSwapchainKHR failed with error code 0x%X.\n", res);
-            return false;
+            return failure(res);
         }
+
+        uint32_t retrievedImageCount = 0;
+        res = vkGetSwapchainImagesKHR(device->vk, newSwapChain, &retrievedImageCount, nullptr);
+        device->noteResult(res);
+        if ((res == VK_SUCCESS) && (retrievedImageCount < desc.textureCount)) {
+            fprintf(stderr, "Image count differs from the texture count.\n");
+            res = VK_ERROR_INITIALIZATION_FAILED;
+        }
+
+        std::vector<VkImage> images(retrievedImageCount);
+        if (res == VK_SUCCESS) {
+            res = vkGetSwapchainImagesKHR(device->vk, newSwapChain, &retrievedImageCount, images.data());
+            device->noteResult(res);
+            if (res != VK_SUCCESS) {
+                fprintf(stderr, "vkGetSwapchainImagesKHR failed with error code 0x%X.\n", res);
+            }
+        }
+
+        if (res != VK_SUCCESS) {
+            vkDestroySwapchainKHR(device->vk, newSwapChain, nullptr);
+            return failure(res);
+        }
+
+        // Assign the swap chain images to the buffer resources.
+        textures.resize(retrievedImageCount);
+        for (uint32_t i = 0; i < retrievedImageCount; i++) {
+            textures[i] = VulkanTexture(device, images[i]);
+            textures[i].desc.dimension = RenderTextureDimension::TEXTURE_2D;
+            textures[i].desc.format = desc.format;
+            textures[i].desc.width = newWidth;
+            textures[i].desc.height = newHeight;
+            textures[i].desc.depth = 1;
+            textures[i].desc.mipLevels = 1;
+            textures[i].desc.arraySize = 1;
+            textures[i].desc.flags = RenderTextureFlag::RENDER_TARGET;
+            textures[i].fillSubresourceRange();
+            const VkResult viewResult = textures[i].createImageView(pickedSurfaceFormat.format);
+            if (viewResult != VK_SUCCESS) {
+                releaseImageViews();
+                textures.clear();
+                vkDestroySwapchainKHR(device->vk, newSwapChain, nullptr);
+                return failure(viewResult);
+            }
+        }
+
+        vk = newSwapChain;
+        createInfo = newCreateInfo;
+        desc.textureCount = retrievedImageCount;
+        width = newWidth;
+        height = newHeight;
 
         // Store the chosen present mode to identify later whether the swapchain needs to be recreated.
         createdPresentMode = requiredPresentMode;
@@ -2409,46 +2749,7 @@ namespace plume {
         // Reset present counter.
         presentCount = 1;
 
-        if (createInfo.oldSwapchain != VK_NULL_HANDLE) {
-            vkDestroySwapchainKHR(commandQueue->device->vk, createInfo.oldSwapchain, nullptr);
-        }
-
-        uint32_t retrievedImageCount = 0;
-        vkGetSwapchainImagesKHR(commandQueue->device->vk, vk, &retrievedImageCount, nullptr);
-        if (retrievedImageCount < desc.textureCount) {
-            releaseSwapChain();
-            fprintf(stderr, "Image count differs from the texture count.\n");
-            return false;
-        }
-
-        desc.textureCount = retrievedImageCount;
-
-        std::vector<VkImage> images(desc.textureCount);
-        res = vkGetSwapchainImagesKHR(commandQueue->device->vk, vk, &desc.textureCount, images.data());
-        if (res != VK_SUCCESS) {
-            releaseSwapChain();
-            fprintf(stderr, "vkGetSwapchainImagesKHR failed with error code 0x%X.\n", res);
-            return false;
-        }
-
-        // Assign the swap chain images to the buffer resources.
-        textures.resize(desc.textureCount);
-
-        for (uint32_t i = 0; i < desc.textureCount; i++) {
-            textures[i] = VulkanTexture(commandQueue->device, images[i]);
-            textures[i].desc.dimension = RenderTextureDimension::TEXTURE_2D;
-            textures[i].desc.format = desc.format;
-            textures[i].desc.width = width;
-            textures[i].desc.height = height;
-            textures[i].desc.depth = 1;
-            textures[i].desc.mipLevels = 1;
-            textures[i].desc.arraySize = 1;
-            textures[i].desc.flags = RenderTextureFlag::RENDER_TARGET;
-            textures[i].fillSubresourceRange();
-            textures[i].createImageView(pickedSurfaceFormat.format);
-        }
-
-        return true;
+        return { RenderResizeStatus::RESIZED, VK_SUCCESS };
     }
 
     bool VulkanSwapChain::needsResize() const {
@@ -2500,6 +2801,7 @@ namespace plume {
     uint32_t VulkanSwapChain::getRefreshRate() const {
         VkRefreshCycleDurationGOOGLE refreshCycle = {};
         VkResult res = vkGetRefreshCycleDurationGOOGLE(commandQueue->device->vk, vk, &refreshCycle);
+        commandQueue->device->noteResult(res);
         if (res != VK_SUCCESS) {
             fprintf(stderr, "vkGetRefreshCycleDurationGOOGLE failed with error code 0x%X.\n", res);
             return 0;
@@ -2538,6 +2840,7 @@ namespace plume {
 
         VulkanCommandSemaphore *interfaceSemaphore = static_cast<VulkanCommandSemaphore *>(signalSemaphore);
         VkResult res = vkAcquireNextImageKHR(commandQueue->device->vk, vk, UINT64_MAX, interfaceSemaphore->vk, VK_NULL_HANDLE, textureIndex);
+        commandQueue->device->noteResult(res);
         if ((res != VK_SUCCESS) && (res != VK_SUBOPTIMAL_KHR)) {
             return false;
         }
@@ -2649,7 +2952,7 @@ namespace plume {
             // We prefer to just ignore this potential hazard on older Vulkan versions as it just seems to be an edge case for some hardware.
             const bool preferNoneForReadOnly = desc.depthAttachmentReadOnly && device->loadStoreOpNoneSupported;
             VkAttachmentDescription attachment = {};
-            attachment.format = toVk(depthAttachmentViewDesc.format);
+            attachment.format = device->toVkFormat(depthAttachmentViewDesc.format);
             attachment.samples = VkSampleCountFlagBits(depthAttachment->desc.multisampling.sampleCount);
             attachment.loadOp = preferNoneForReadOnly ? VK_ATTACHMENT_LOAD_OP_NONE_EXT : VK_ATTACHMENT_LOAD_OP_LOAD;
             attachment.storeOp = preferNoneForReadOnly ? VK_ATTACHMENT_STORE_OP_NONE_EXT : VK_ATTACHMENT_STORE_OP_STORE;
@@ -2756,6 +3059,7 @@ namespace plume {
 
     void VulkanQueryPool::queryResults() {
 	    VkResult res = vkGetQueryPoolResults(device->vk, vk, 0, uint32_t(results.size()), sizeof(uint64_t) * results.size(), results.data(), sizeof(uint64_t), VK_QUERY_RESULT_64_BIT);
+        device->noteResult(res);
         if (res != VK_SUCCESS) {
             fprintf(stderr, "vkGetQueryPoolResults failed with error code 0x%X.\n", res);
             return;
@@ -2834,6 +3138,10 @@ namespace plume {
     }
 
     VulkanCommandList::~VulkanCommandList() {
+        for (VkDescriptorPool pool : rootPools) {
+            vkDestroyDescriptorPool(queue->device->vk, pool, nullptr);
+        }
+
         if (vk != VK_NULL_HANDLE) {
             vkFreeCommandBuffers(queue->device->vk, commandPool, 1, &vk);
         }
@@ -2844,13 +3152,48 @@ namespace plume {
     }
 
     void VulkanCommandList::begin() {
-        vkResetCommandBuffer(vk, 0);
+        activeGraphicsPipeline = nullptr;
+        std::fill(blendConstants, blendConstants + 4, 1.0f);
+        dynamicStencilReferenceSet = false;
+        appliedStencilReferenceValid = false;
+        viewports.clear();
+        scissors.clear();
+        appliedViewportCount = 0;
+        appliedScissorCount = 0;
+        rootBindings.clear();
+        rootSet = VK_NULL_HANDLE;
+        rootSetDirty = false;
+        rootOffsetsDirty = false;
+        rootSets.clear();
+        rootPoolIndex = 0;
+        textureUndo.clear();
+        bufferUndo.clear();
+        activeRenderPass = VK_NULL_HANDLE;
+
+        if (vk == VK_NULL_HANDLE) {
+            recordingResult = VK_ERROR_INITIALIZATION_FAILED;
+            return;
+        }
+
+        VkResult res = vkResetCommandBuffer(vk, 0);
+        queue->device->noteResult(res);
+        if (res != VK_SUCCESS) {
+            fprintf(stderr, "vkResetCommandBuffer failed with error code 0x%X.\n", res);
+            recordingResult = res;
+            return;
+        }
+
+        for (VkDescriptorPool pool : rootPools) {
+            vkResetDescriptorPool(queue->device->vk, pool, 0);
+        }
 
         VkCommandBufferBeginInfo beginInfo = {};
         beginInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
         beginInfo.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
 
-        VkResult res = vkBeginCommandBuffer(vk, &beginInfo);
+        res = vkBeginCommandBuffer(vk, &beginInfo);
+        queue->device->noteResult(res);
+        recordingResult = res;
         if (res != VK_SUCCESS) {
             fprintf(stderr, "vkBeginCommandBuffer failed with error code 0x%X.\n", res);
             return;
@@ -2858,21 +3201,32 @@ namespace plume {
     }
 
     void VulkanCommandList::end() {
-        endActiveRenderPass();
+        if (recordingResult == VK_SUCCESS) {
+            endActiveRenderPass();
 
-        VkResult res = vkEndCommandBuffer(vk);
-        if (res != VK_SUCCESS) {
-            fprintf(stderr, "vkEndCommandBuffer failed with error code 0x%X.\n", res);
-            return;
+            VkResult res = vkEndCommandBuffer(vk);
+            queue->device->noteResult(res);
+            if (res != VK_SUCCESS) {
+                fprintf(stderr, "vkEndCommandBuffer failed with error code 0x%X.\n", res);
+                recordingResult = res;
+                return;
+            }
         }
 
         targetFramebuffer = nullptr;
         activeComputePipelineLayout = nullptr;
         activeGraphicsPipelineLayout = nullptr;
         activeRaytracingPipelineLayout = nullptr;
+        activeGraphicsPipeline = nullptr;
+        dynamicStencilReferenceSet = false;
+        appliedStencilReferenceValid = false;
     }
 
     void VulkanCommandList::barriers(RenderBarrierStages stages, const RenderBufferBarrier *bufferBarriers, uint32_t bufferBarriersCount, const RenderTextureBarrier *textureBarriers, uint32_t textureBarriersCount) {
+        if (recordingResult != VK_SUCCESS) {
+            return;
+        }
+
         assert((bufferBarriersCount == 0) || (bufferBarriers != nullptr));
         assert((textureBarriersCount == 0) || (textureBarriers != nullptr));
 
@@ -2905,6 +3259,7 @@ namespace plume {
             bufferMemoryBarrier.size = interfaceBuffer->desc.size;
             bufferMemoryBarriers.emplace_back(bufferMemoryBarrier);
             srcStageMask |= toStageFlags(interfaceBuffer->barrierStages, geometryEnabled, rtEnabled);
+            bufferUndo.push_back({ interfaceBuffer, interfaceBuffer->barrierStages });
             interfaceBuffer->barrierStages = stages;
         }
 
@@ -2925,6 +3280,7 @@ namespace plume {
             imageMemoryBarrier.subresourceRange.aspectMask = toAspectFlags(interfaceTexture->desc.format, interfaceTexture->desc.flags);
             imageMemoryBarriers.emplace_back(imageMemoryBarrier);
             srcStageMask |= toStageFlags(interfaceTexture->barrierStages, geometryEnabled, rtEnabled);
+            textureUndo.push_back({ interfaceTexture, interfaceTexture->textureLayout, interfaceTexture->barrierStages });
             interfaceTexture->textureLayout = textureBarrier.layout;
             interfaceTexture->barrierStages = stages;
         }
@@ -2937,12 +3293,24 @@ namespace plume {
     }
 
     void VulkanCommandList::dispatch(uint32_t threadGroupCountX, uint32_t threadGroupCountY, uint32_t threadGroupCountZ) {
+        if (recordingResult != VK_SUCCESS) {
+            return;
+        }
+
         assert(activeComputePipelineLayout != nullptr);
+        if ((activeComputePipelineLayout != nullptr) && !activeComputePipelineLayout->rootDescriptors.empty()) {
+            fail(VK_ERROR_UNKNOWN, "compute dispatch with a layout that declares root descriptors, which only graphics can bind");
+            return;
+        }
 
         vkCmdDispatch(vk, threadGroupCountX, threadGroupCountY, threadGroupCountZ);
     }
 
     void VulkanCommandList::traceRays(uint32_t width, uint32_t height, uint32_t depth, RenderBufferReference shaderBindingTable, const RenderShaderBindingGroupsInfo &shaderBindingGroupsInfo) {
+        if (recordingResult != VK_SUCCESS) {
+            return;
+        }
+
         const VulkanBuffer *interfaceBuffer = static_cast<const VulkanBuffer *>(shaderBindingTable.ref);
         assert(interfaceBuffer != nullptr);
         assert((interfaceBuffer->desc.flags & RenderBufferFlag::SHADER_BINDING_TABLE) && "Buffer must allow being used as a shader binding table.");
@@ -2977,20 +3345,40 @@ namespace plume {
     }
 
     void VulkanCommandList::drawInstanced(uint32_t vertexCountPerInstance, uint32_t instanceCount, uint32_t startVertexLocation, uint32_t startInstanceLocation) {
+        if (recordingResult != VK_SUCCESS) {
+            return;
+        }
+
         assert(activeGraphicsPipelineLayout != nullptr);
+        if (!flushRootDescriptors()) {
+            return;
+        }
+
         checkActiveRenderPass();
 
         vkCmdDraw(vk, vertexCountPerInstance, instanceCount, startVertexLocation, startInstanceLocation);
     }
     
     void VulkanCommandList::drawIndexedInstanced(uint32_t indexCountPerInstance, uint32_t instanceCount, uint32_t startIndexLocation, int32_t baseVertexLocation, uint32_t startInstanceLocation) {
+        if (recordingResult != VK_SUCCESS) {
+            return;
+        }
+
         assert(activeGraphicsPipelineLayout != nullptr);
+        if (!flushRootDescriptors()) {
+            return;
+        }
+
         checkActiveRenderPass();
 
         vkCmdDrawIndexed(vk, indexCountPerInstance, instanceCount, startIndexLocation, baseVertexLocation, startInstanceLocation);
     }
 
     void VulkanCommandList::setPipeline(const RenderPipeline *pipeline) {
+        if (recordingResult != VK_SUCCESS) {
+            return;
+        }
+
         assert(pipeline != nullptr);
 
         const VulkanPipeline *interfacePipeline = static_cast<const VulkanPipeline *>(pipeline);
@@ -3003,6 +3391,31 @@ namespace plume {
         case VulkanPipeline::Type::Graphics: {
             const VulkanGraphicsPipeline *graphicsPipeline = static_cast<const VulkanGraphicsPipeline *>(interfacePipeline);
             vkCmdBindPipeline(vk, VK_PIPELINE_BIND_POINT_GRAPHICS, graphicsPipeline->vk);
+            activeGraphicsPipeline = graphicsPipeline;
+            if (graphicsPipeline->dynamicBlendConstants) {
+                vkCmdSetBlendConstants(vk, blendConstants);
+            }
+
+            if (graphicsPipeline->dynamicStencilReference) {
+                const uint32_t wantedReference = dynamicStencilReferenceSet ? dynamicStencilReference : graphicsPipeline->stencilReference;
+                if (!appliedStencilReferenceValid || (appliedStencilReference != wantedReference)) {
+                    vkCmdSetStencilReference(vk, VK_STENCIL_FACE_FRONT_AND_BACK, wantedReference);
+                    appliedStencilReference = wantedReference;
+                    appliedStencilReferenceValid = true;
+                }
+            }
+            else {
+                // Static stencil state invalidates the cached dynamic reference.
+                appliedStencilReferenceValid = false;
+            }
+
+            if (!viewports.empty() && (graphicsPipeline->viewportCount > appliedViewportCount)) {
+                applyViewports();
+            }
+
+            if (!scissors.empty() && (graphicsPipeline->viewportCount > appliedScissorCount)) {
+                applyScissors();
+            }
             break;
         }
         case VulkanPipeline::Type::Raytracing: {
@@ -3017,12 +3430,24 @@ namespace plume {
     }
 
     void VulkanCommandList::setComputePipelineLayout(const RenderPipelineLayout *pipelineLayout) {
+        if (recordingResult != VK_SUCCESS) {
+            return;
+        }
+
         assert(pipelineLayout != nullptr);
+        if ((pipelineLayout == nullptr) || (static_cast<const VulkanPipelineLayout *>(pipelineLayout)->vk == VK_NULL_HANDLE)) {
+            fail(VK_ERROR_UNKNOWN, "pipeline layout without a native handle");
+            return;
+        }
 
         activeComputePipelineLayout = static_cast<const VulkanPipelineLayout *>(pipelineLayout);
     }
 
     void VulkanCommandList::setComputePushConstants(uint32_t rangeIndex, const void *data, uint32_t offset, uint32_t size) {
+        if (recordingResult != VK_SUCCESS) {
+            return;
+        }
+
         assert(activeComputePipelineLayout != nullptr);
         assert(rangeIndex < activeComputePipelineLayout->pushConstantRanges.size());
         
@@ -3031,16 +3456,40 @@ namespace plume {
     }
 
     void VulkanCommandList::setComputeDescriptorSet(RenderDescriptorSet *descriptorSet, uint32_t setIndex) {
+        if (recordingResult != VK_SUCCESS) {
+            return;
+        }
+
         setDescriptorSet(VK_PIPELINE_BIND_POINT_COMPUTE, activeComputePipelineLayout, descriptorSet, setIndex);
     }
 
     void VulkanCommandList::setGraphicsPipelineLayout(const RenderPipelineLayout *pipelineLayout) {
-        assert(pipelineLayout != nullptr);
+        if (recordingResult != VK_SUCCESS) {
+            return;
+        }
 
-        activeGraphicsPipelineLayout = static_cast<const VulkanPipelineLayout *>(pipelineLayout);
+        assert(pipelineLayout != nullptr);
+        if ((pipelineLayout == nullptr) || (static_cast<const VulkanPipelineLayout *>(pipelineLayout)->vk == VK_NULL_HANDLE)) {
+            fail(VK_ERROR_UNKNOWN, "pipeline layout without a native handle");
+            return;
+        }
+
+        // Changing layouts invalidates root bindings, as a root signature change does on D3D12.
+        const VulkanPipelineLayout *interfaceLayout = static_cast<const VulkanPipelineLayout *>(pipelineLayout);
+        if ((interfaceLayout != activeGraphicsPipelineLayout) || (rootBindings.size() != interfaceLayout->rootDescriptors.size())) {
+            rootBindings.assign(interfaceLayout->rootDescriptors.size(), RootBinding());
+            rootSetDirty = !rootBindings.empty();
+            rootOffsetsDirty = rootSetDirty;
+        }
+
+        activeGraphicsPipelineLayout = interfaceLayout;
     }
 
     void VulkanCommandList::setGraphicsPushConstants(uint32_t rangeIndex, const void *data, uint32_t offset, uint32_t size) {
+        if (recordingResult != VK_SUCCESS) {
+            return;
+        }
+
         assert(activeGraphicsPipelineLayout != nullptr);
         assert(rangeIndex < activeGraphicsPipelineLayout->pushConstantRanges.size());
 
@@ -3049,20 +3498,231 @@ namespace plume {
     }
 
     void VulkanCommandList::setGraphicsDescriptorSet(RenderDescriptorSet *descriptorSet, uint32_t setIndex) {
+        if (recordingResult != VK_SUCCESS) {
+            return;
+        }
+
         setDescriptorSet(VK_PIPELINE_BIND_POINT_GRAPHICS, activeGraphicsPipelineLayout, descriptorSet, setIndex);
     }
 
+    // A recording error suppresses later commands and invalidates the entire submit batch.
+    void VulkanCommandList::fail(VkResult result, const char *reason) {
+        queue->device->noteResult(result);
+        if (recordingResult == VK_SUCCESS) {
+            recordingResult = result;
+            fprintf(stderr, "Command list failed: %s (error code 0x%X).\n", reason, result);
+        }
+    }
+
+    void VulkanCommandList::undoBarrierTracking() {
+        for (auto it = textureUndo.rbegin(); it != textureUndo.rend(); ++it) {
+            it->texture->textureLayout = it->layout;
+            it->texture->barrierStages = it->stages;
+        }
+
+        for (auto it = bufferUndo.rbegin(); it != bufferUndo.rend(); ++it) {
+            it->buffer->barrierStages = it->stages;
+        }
+
+        textureUndo.clear();
+        bufferUndo.clear();
+    }
+
+    // The descriptor range stays fixed across dynamic offsets. Each offset must leave the full range available.
+    // Cap it at the buffer and device limits, 64 KiB for constants (the D3D12 maximum) and 128 MiB for storage
+    // (the minimum maxStorageBufferRange).
+    static uint64_t rootDescriptorRange(const VulkanDevice *device, RenderRootDescriptorType type, uint64_t bufferSize) {
+        const VkPhysicalDeviceLimits &limits = device->physicalDeviceProperties.limits;
+        const uint64_t limit = (type == RenderRootDescriptorType::CONSTANT_BUFFER) ? std::min<uint64_t>(65536, limits.maxUniformBufferRange) : std::min<uint64_t>(uint64_t(1) << 27, limits.maxStorageBufferRange);
+        return std::min<uint64_t>(bufferSize, limit);
+    }
+
     void VulkanCommandList::setGraphicsRootDescriptor(RenderBufferReference bufferReference, uint32_t rootDescriptorIndex) {
-        assert(false && "Root descriptors are not supported in Vulkan.");
+        if (recordingResult != VK_SUCCESS) {
+            return;
+        }
+
+        assert(activeGraphicsPipelineLayout != nullptr);
+        const VulkanBuffer *interfaceBuffer = static_cast<const VulkanBuffer *>(bufferReference.ref);
+        if ((activeGraphicsPipelineLayout == nullptr) || (interfaceBuffer == nullptr) || (rootDescriptorIndex >= activeGraphicsPipelineLayout->rootDescriptors.size()) || (rootDescriptorIndex >= rootBindings.size())) {
+            fail(VK_ERROR_UNKNOWN, "root descriptor set without a layout slot or buffer");
+            return;
+        }
+
+        const VulkanPipelineLayout::RootDescriptor &rootDescriptor = activeGraphicsPipelineLayout->rootDescriptors[rootDescriptorIndex];
+        const VkPhysicalDeviceLimits &limits = queue->device->physicalDeviceProperties.limits;
+        const uint64_t alignment = (rootDescriptor.type == RenderRootDescriptorType::CONSTANT_BUFFER) ? limits.minUniformBufferOffsetAlignment : limits.minStorageBufferOffsetAlignment;
+        const RenderBufferFlags requiredUsage = (rootDescriptor.type == RenderRootDescriptorType::CONSTANT_BUFFER) ? RenderBufferFlag::CONSTANT : RenderBufferFlag::STORAGE;
+        if ((interfaceBuffer->vk == VK_NULL_HANDLE) || ((interfaceBuffer->desc.flags & requiredUsage) == 0)) {
+            fail(VK_ERROR_UNKNOWN, "root descriptor buffer has no native handle or lacks the constant or storage usage flag");
+            return;
+        }
+
+        const uint64_t range = rootDescriptorRange(queue->device, rootDescriptor.type, interfaceBuffer->desc.size);
+        if (((bufferReference.offset % alignment) != 0) || (bufferReference.offset > UINT32_MAX) || ((bufferReference.offset + range) > interfaceBuffer->desc.size)) {
+            fail(VK_ERROR_UNKNOWN, "root descriptor offset is misaligned or leaves less than the descriptor range in the buffer");
+            return;
+        }
+
+        RootBinding &binding = rootBindings[rootDescriptorIndex];
+        if (binding.buffer != interfaceBuffer) {
+            binding.buffer = interfaceBuffer;
+            rootSetDirty = true;
+            rootOffsetsDirty = true;
+        }
+
+        if (binding.offset != bufferReference.offset) {
+            binding.offset = bufferReference.offset;
+            rootOffsetsDirty = true;
+        }
+    }
+
+    VkResult VulkanCommandList::acquireRootSet(const VulkanPipelineLayout *pipelineLayout, VkDescriptorSet &set) {
+        VulkanDevice *device = queue->device;
+        std::pair<const VulkanPipelineLayout *, std::vector<VkBuffer>> key;
+        key.first = pipelineLayout;
+        for (const RootBinding &binding : rootBindings) {
+            key.second.emplace_back(binding.buffer->vk);
+        }
+
+        const auto found = rootSets.find(key);
+        if (found != rootSets.end()) {
+            set = found->second;
+            return VK_SUCCESS;
+        }
+
+        const uint32_t descriptorCount = uint32_t(pipelineLayout->rootDescriptors.size());
+        VkDescriptorSetLayout setLayout = pipelineLayout->descriptorSetLayouts[pipelineLayout->rootSetIndex]->vk;
+        set = VK_NULL_HANDLE;
+        while (set == VK_NULL_HANDLE) {
+            bool createdPool = false;
+            if (rootPoolIndex >= rootPools.size()) {
+                constexpr uint32_t PoolSets = 128;
+                const VkDescriptorPoolSize poolSizes[2] = {
+                    { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, PoolSets * descriptorCount },
+                    { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC, PoolSets * descriptorCount }
+                };
+
+                VkDescriptorPoolCreateInfo poolInfo = {};
+                poolInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+                poolInfo.maxSets = PoolSets;
+                poolInfo.pPoolSizes = poolSizes;
+                poolInfo.poolSizeCount = 2;
+
+                VkDescriptorPool pool = VK_NULL_HANDLE;
+                VkResult res = vkCreateDescriptorPool(device->vk, &poolInfo, nullptr, &pool);
+                if (res != VK_SUCCESS) {
+                    fprintf(stderr, "vkCreateDescriptorPool failed with error code 0x%X.\n", res);
+                    return res;
+                }
+
+                rootPools.emplace_back(pool);
+                createdPool = true;
+            }
+
+            VkDescriptorSetAllocateInfo allocateInfo = {};
+            allocateInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+            allocateInfo.descriptorPool = rootPools[rootPoolIndex];
+            allocateInfo.descriptorSetCount = 1;
+            allocateInfo.pSetLayouts = &setLayout;
+
+            VkResult res = vkAllocateDescriptorSets(device->vk, &allocateInfo, &set);
+            if (res == VK_SUCCESS) {
+                break;
+            }
+
+            set = VK_NULL_HANDLE;
+            if (!createdPool && ((res == VK_ERROR_OUT_OF_POOL_MEMORY) || (res == VK_ERROR_FRAGMENTED_POOL))) {
+                rootPoolIndex++;
+                continue;
+            }
+
+            fprintf(stderr, "vkAllocateDescriptorSets failed with error code 0x%X.\n", res);
+            return res;
+        }
+
+        thread_local std::vector<VkDescriptorBufferInfo> bufferInfos;
+        thread_local std::vector<VkWriteDescriptorSet> writes;
+        bufferInfos.clear();
+        writes.clear();
+        bufferInfos.resize(descriptorCount);
+        for (uint32_t i = 0; i < descriptorCount; i++) {
+            const VulkanPipelineLayout::RootDescriptor &rootDescriptor = pipelineLayout->rootDescriptors[i];
+            const VulkanBuffer *buffer = rootBindings[i].buffer;
+            bufferInfos[i].buffer = buffer->vk;
+            bufferInfos[i].offset = 0;
+            bufferInfos[i].range = rootDescriptorRange(device, rootDescriptor.type, buffer->desc.size);
+
+            VkWriteDescriptorSet write = {};
+            write.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+            write.dstSet = set;
+            write.dstBinding = rootDescriptor.binding;
+            write.descriptorCount = 1;
+            write.descriptorType = (rootDescriptor.type == RenderRootDescriptorType::CONSTANT_BUFFER) ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC : VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC;
+            write.pBufferInfo = &bufferInfos[i];
+            writes.emplace_back(write);
+        }
+
+        vkUpdateDescriptorSets(device->vk, uint32_t(writes.size()), writes.data(), 0, nullptr);
+        rootSets.emplace(std::move(key), set);
+        rootSetsCreated++;
+        return VK_SUCCESS;
+    }
+
+    // Rebind after a buffer, offset or layout change. A missing root binding fails the entire command list.
+    bool VulkanCommandList::flushRootDescriptors() {
+        const VulkanPipelineLayout *pipelineLayout = activeGraphicsPipelineLayout;
+        if ((pipelineLayout == nullptr) || pipelineLayout->rootDescriptors.empty() || (!rootSetDirty && !rootOffsetsDirty)) {
+            return true;
+        }
+
+        for (const RootBinding &binding : rootBindings) {
+            if (binding.buffer == nullptr) {
+                fail(VK_ERROR_UNKNOWN, "draw with a root descriptor of the layout not set");
+                return false;
+            }
+        }
+
+        if (rootSetDirty) {
+            const VkResult res = acquireRootSet(pipelineLayout, rootSet);
+            if (res != VK_SUCCESS) {
+                fail(res, "root descriptor set could not be created");
+                return false;
+            }
+
+            rootSetDirty = false;
+        }
+
+        thread_local std::vector<uint32_t> dynamicOffsets;
+        dynamicOffsets.resize(rootBindings.size());
+        for (size_t i = 0; i < rootBindings.size(); i++) {
+            dynamicOffsets[pipelineLayout->rootDescriptors[i].dynamicIndex] = uint32_t(rootBindings[i].offset);
+        }
+
+        vkCmdBindDescriptorSets(vk, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelineLayout->vk, pipelineLayout->rootSetIndex, 1, &rootSet, uint32_t(dynamicOffsets.size()), dynamicOffsets.data());
+        rootOffsetsDirty = false;
+        return true;
     }
 
     void VulkanCommandList::setRaytracingPipelineLayout(const RenderPipelineLayout *pipelineLayout) {
+        if (recordingResult != VK_SUCCESS) {
+            return;
+        }
+
         assert(pipelineLayout != nullptr);
+        if ((pipelineLayout == nullptr) || (static_cast<const VulkanPipelineLayout *>(pipelineLayout)->vk == VK_NULL_HANDLE)) {
+            fail(VK_ERROR_UNKNOWN, "pipeline layout without a native handle");
+            return;
+        }
 
         activeRaytracingPipelineLayout = static_cast<const VulkanPipelineLayout *>(pipelineLayout);
     }
 
     void VulkanCommandList::setRaytracingPushConstants(uint32_t rangeIndex, const void *data, uint32_t offset, uint32_t size) {
+        if (recordingResult != VK_SUCCESS) {
+            return;
+        }
+
         assert(activeRaytracingPipelineLayout != nullptr);
         assert(rangeIndex < activeRaytracingPipelineLayout->pushConstantRanges.size());
 
@@ -3074,10 +3734,18 @@ namespace plume {
     }
 
     void VulkanCommandList::setRaytracingDescriptorSet(RenderDescriptorSet *descriptorSet, uint32_t setIndex) {
+        if (recordingResult != VK_SUCCESS) {
+            return;
+        }
+
         setDescriptorSet(VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR, activeRaytracingPipelineLayout, descriptorSet, setIndex);
     }
 
     void VulkanCommandList::setIndexBuffer(const RenderIndexBufferView *view) {
+        if (recordingResult != VK_SUCCESS) {
+            return;
+        }
+
         if (view != nullptr) {
             const VulkanBuffer *interfaceBuffer = static_cast<const VulkanBuffer *>(view->buffer.ref);
             vkCmdBindIndexBuffer(vk, (interfaceBuffer != nullptr) ? interfaceBuffer->vk : VK_NULL_HANDLE, view->buffer.offset, toIndexType(view->format));
@@ -3085,6 +3753,10 @@ namespace plume {
     }
 
     void VulkanCommandList::setVertexBuffers(uint32_t startSlot, const RenderVertexBufferView *views, uint32_t viewCount, const RenderInputSlot *inputSlots) {
+        if (recordingResult != VK_SUCCESS) {
+            return;
+        }
+
         if ((views != nullptr) && (viewCount > 0)) {
             // Input slots aren't actually used by Vulkan as the stride is baked into the pipeline, but we validate it for the sake of consistency with D3D12.
             assert(inputSlots != nullptr);
@@ -3107,47 +3779,80 @@ namespace plume {
         }
     }
 
-    void VulkanCommandList::setViewports(const RenderViewport *viewports, uint32_t count) {
-        if (count > 1) {
-            thread_local std::vector<VkViewport> viewportVector;
-            viewportVector.clear();
-
-            for (uint32_t i = 0; i < count; i++) {
-                viewportVector.emplace_back(VkViewport{ viewports[i].x, viewports[i].y, viewports[i].width, viewports[i].height, viewports[i].minDepth, viewports[i].maxDepth });
-            }
-
-            if (!viewportVector.empty()) {
-                vkCmdSetViewport(vk, 0, uint32_t(viewportVector.size()), viewportVector.data());
-            }
+    // Repeat the last entry to populate every dynamic viewport and scissor declared by the pipeline.
+    void VulkanCommandList::applyViewports() {
+        uint32_t count = uint32_t(viewports.size());
+        if ((activeGraphicsPipeline != nullptr) && (activeGraphicsPipeline->viewportCount > count)) {
+            thread_local std::vector<VkViewport> padded;
+            padded = viewports;
+            padded.resize(activeGraphicsPipeline->viewportCount, viewports.back());
+            count = uint32_t(padded.size());
+            vkCmdSetViewport(vk, 0, count, padded.data());
         }
         else {
-            // Single element fast path.
-            VkViewport viewport = VkViewport{ viewports[0].x, viewports[0].y, viewports[0].width, viewports[0].height, viewports[0].minDepth, viewports[0].maxDepth };
-            vkCmdSetViewport(vk, 0, 1, &viewport);
+            vkCmdSetViewport(vk, 0, count, viewports.data());
         }
+
+        appliedViewportCount = count;
+    }
+
+    void VulkanCommandList::applyScissors() {
+        uint32_t count = uint32_t(scissors.size());
+        if ((activeGraphicsPipeline != nullptr) && (activeGraphicsPipeline->viewportCount > count)) {
+            thread_local std::vector<VkRect2D> padded;
+            padded = scissors;
+            padded.resize(activeGraphicsPipeline->viewportCount, scissors.back());
+            count = uint32_t(padded.size());
+            vkCmdSetScissor(vk, 0, count, padded.data());
+        }
+        else {
+            vkCmdSetScissor(vk, 0, count, scissors.data());
+        }
+
+        appliedScissorCount = count;
+    }
+
+    void VulkanCommandList::setViewports(const RenderViewport *viewports, uint32_t count) {
+        if (recordingResult != VK_SUCCESS) {
+            return;
+        }
+
+        assert(viewports != nullptr);
+        if (count == 0) {
+            return;
+        }
+
+        this->viewports.clear();
+        for (uint32_t i = 0; i < count; i++) {
+            this->viewports.emplace_back(VkViewport{ viewports[i].x, viewports[i].y, viewports[i].width, viewports[i].height, viewports[i].minDepth, viewports[i].maxDepth });
+        }
+
+        applyViewports();
     }
 
     void VulkanCommandList::setScissors(const RenderRect *scissorRects, uint32_t count) {
-        if (count > 1) {
-            thread_local std::vector<VkRect2D> scissorVector;
-            scissorVector.clear();
-
-            for (uint32_t i = 0; i < count; i++) {
-                scissorVector.emplace_back(VkRect2D{ VkOffset2D{ scissorRects[i].left, scissorRects[i].top }, VkExtent2D{ uint32_t(scissorRects[i].right - scissorRects[i].left), uint32_t(scissorRects[i].bottom - scissorRects[i].top) } });
-            }
-
-            if (!scissorVector.empty()) {
-                vkCmdSetScissor(vk, 0, uint32_t(scissorVector.size()), scissorVector.data());
-            }
+        if (recordingResult != VK_SUCCESS) {
+            return;
         }
-        else {
-            // Single element fast path.
-            VkRect2D scissor = VkRect2D{ VkOffset2D{ scissorRects[0].left, scissorRects[0].top }, VkExtent2D{ uint32_t(scissorRects[0].right - scissorRects[0].left), uint32_t(scissorRects[0].bottom - scissorRects[0].top) } };
-            vkCmdSetScissor(vk, 0, 1, &scissor);
+
+        assert(scissorRects != nullptr);
+        if (count == 0) {
+            return;
         }
+
+        scissors.clear();
+        for (uint32_t i = 0; i < count; i++) {
+            scissors.emplace_back(VkRect2D{ VkOffset2D{ scissorRects[i].left, scissorRects[i].top }, VkExtent2D{ uint32_t(scissorRects[i].right - scissorRects[i].left), uint32_t(scissorRects[i].bottom - scissorRects[i].top) } });
+        }
+
+        applyScissors();
     }
 
     void VulkanCommandList::setFramebuffer(const RenderFramebuffer *framebuffer) {
+        if (recordingResult != VK_SUCCESS) {
+            return;
+        }
+
         endActiveRenderPass();
 
         if (framebuffer != nullptr) {
@@ -3160,7 +3865,44 @@ namespace plume {
     }
 
     void VulkanCommandList::setDepthBias(float depthBias, float depthBiasClamp, float slopeScaledDepthBias) {
+        if (recordingResult != VK_SUCCESS) {
+            return;
+        }
+
         vkCmdSetDepthBias(vk, depthBias, depthBiasClamp, slopeScaledDepthBias);
+    }
+
+    void VulkanCommandList::setStencilReference(uint32_t reference) {
+        if (recordingResult != VK_SUCCESS) {
+            return;
+        }
+
+        dynamicStencilReference = reference;
+        dynamicStencilReferenceSet = true;
+
+        // Defer the reference until a pipeline with dynamic stencil state is bound.
+        if ((activeGraphicsPipeline != nullptr) && activeGraphicsPipeline->dynamicStencilReference) {
+            vkCmdSetStencilReference(vk, VK_STENCIL_FACE_FRONT_AND_BACK, reference);
+            appliedStencilReference = reference;
+            appliedStencilReferenceValid = true;
+        }
+        else {
+            appliedStencilReferenceValid = false;
+        }
+    }
+
+    void VulkanCommandList::setBlendConstants(const float *rgba) {
+        if (recordingResult != VK_SUCCESS) {
+            return;
+        }
+
+        assert(rgba != nullptr);
+        std::copy(rgba, rgba + 4, blendConstants);
+
+        // Defer the constants until a pipeline with dynamic blend state is bound.
+        if ((activeGraphicsPipeline != nullptr) && activeGraphicsPipeline->dynamicBlendConstants) {
+            vkCmdSetBlendConstants(vk, blendConstants);
+        }
     }
 
     static void clearCommonRectVector(uint32_t width, uint32_t height, const RenderRect *clearRects, uint32_t clearRectsCount, std::vector<VkClearRect> &rectVector) {
@@ -3191,6 +3933,10 @@ namespace plume {
     }
 
     void VulkanCommandList::clearColor(uint32_t attachmentIndex, RenderColor colorValue, const RenderRect *clearRects, uint32_t clearRectsCount) {
+        if (recordingResult != VK_SUCCESS) {
+            return;
+        }
+
         assert(targetFramebuffer != nullptr);
         assert(attachmentIndex < targetFramebuffer->colorAttachments.size());
         assert((clearRectsCount == 0) || (clearRects != nullptr));
@@ -3212,6 +3958,10 @@ namespace plume {
     }
 
     void VulkanCommandList::clearDepthStencil(bool clearDepth, bool clearStencil, float depthValue, uint32_t stencilValue, const RenderRect *clearRects, uint32_t clearRectsCount) {
+        if (recordingResult != VK_SUCCESS) {
+            return;
+        }
+
         assert(targetFramebuffer != nullptr);
         assert((clearRectsCount == 0) || (clearRects != nullptr));
 
@@ -3235,6 +3985,10 @@ namespace plume {
     }
 
     void VulkanCommandList::copyBufferRegion(RenderBufferReference dstBuffer, RenderBufferReference srcBuffer, uint64_t size) {
+        if (recordingResult != VK_SUCCESS) {
+            return;
+        }
+
         endActiveRenderPass();
 
         assert(dstBuffer.ref != nullptr);
@@ -3250,6 +4004,10 @@ namespace plume {
     }
 
     void VulkanCommandList::copyTextureRegion(const RenderTextureCopyLocation &dstLocation, const RenderTextureCopyLocation &srcLocation, uint32_t dstX, uint32_t dstY, uint32_t dstZ, const RenderBox *srcBox) {
+        if (recordingResult != VK_SUCCESS) {
+            return;
+        }
+
         endActiveRenderPass();
         
         assert(dstLocation.type != RenderTextureCopyType::UNKNOWN);
@@ -3280,7 +4038,95 @@ namespace plume {
             imageCopy.imageExtent.depth = srcLocation.placedFootprint.depth;
             vkCmdCopyBufferToImage(vk, srcBuffer->vk, dstTexture->vk, toImageLayout(dstTexture->textureLayout), 1, &imageCopy);
         }
+        else if ((dstLocation.type == RenderTextureCopyType::PLACED_FOOTPRINT) && (srcLocation.type == RenderTextureCopyType::SUBRESOURCE)) {
+            if ((srcTexture == nullptr) || (dstBuffer == nullptr)) {
+                fail(VK_ERROR_UNKNOWN, "texture to buffer copy without a texture or buffer");
+                return;
+            }
+
+            // The footprint describes the destination layout. The source box or full mip determines the copy extent.
+            const RenderFormat footprintFormat = dstLocation.placedFootprint.format;
+            const auto sizeable = [](RenderFormat format) {
+                return (format != RenderFormat::BC5_TYPELESS) && (format != RenderFormat::BC6H_TYPELESS) && (format != RenderFormat::BC7_TYPELESS);
+            };
+
+            if (!sizeable(footprintFormat) || !sizeable(srcTexture->desc.format)) {
+                fail(VK_ERROR_UNKNOWN, "texture to buffer copy of a typeless block-compressed format, whose texel size is unknown");
+                return;
+            }
+
+            const uint32_t blockWidth = RenderFormatBlockWidth(footprintFormat);
+            const uint32_t texelBytes = RenderFormatSize(footprintFormat);
+            const uint32_t footprintWidth = ((dstLocation.placedFootprint.width + blockWidth - 1) / blockWidth) * blockWidth;
+            const uint32_t footprintHeight = ((dstLocation.placedFootprint.height + blockWidth - 1) / blockWidth) * blockWidth;
+            VkBufferImageCopy imageCopy = {};
+            imageCopy.bufferRowLength = ((dstLocation.placedFootprint.rowWidth + blockWidth - 1) / blockWidth) * blockWidth;
+            imageCopy.bufferImageHeight = footprintHeight;
+
+            // Vulkan copies one aspect at a time. A one-byte footprint selects stencil. Depth requires four bytes
+            // per texel for both D32_FLOAT_S8_UINT and D24_UNORM_S8_UINT.
+            uint32_t aspectBytes = RenderFormatSize(srcTexture->desc.format);
+            imageCopy.imageSubresource.aspectMask = toAspectFlags(srcTexture->desc.format, srcTexture->desc.flags);
+            if ((imageCopy.imageSubresource.aspectMask & VK_IMAGE_ASPECT_STENCIL_BIT) != 0) {
+                const bool stencil = (texelBytes == 1);
+                imageCopy.imageSubresource.aspectMask = stencil ? VK_IMAGE_ASPECT_STENCIL_BIT : VK_IMAGE_ASPECT_DEPTH_BIT;
+                aspectBytes = stencil ? 1 : 4;
+            }
+
+            imageCopy.imageSubresource.baseArrayLayer = srcLocation.subresource.arrayIndex;
+            imageCopy.imageSubresource.layerCount = 1;
+            imageCopy.imageSubresource.mipLevel = srcLocation.subresource.mipLevel;
+            if (srcBox != nullptr) {
+                imageCopy.imageOffset.x = srcBox->left;
+                imageCopy.imageOffset.y = srcBox->top;
+                imageCopy.imageOffset.z = srcBox->front;
+                imageCopy.imageExtent.width = srcBox->right - srcBox->left;
+                imageCopy.imageExtent.height = srcBox->bottom - srcBox->top;
+                imageCopy.imageExtent.depth = srcBox->back - srcBox->front;
+            }
+            else {
+                const uint32_t mip = srcLocation.subresource.mipLevel;
+                imageCopy.imageExtent.width = std::max(1u, uint32_t(srcTexture->desc.width) >> mip);
+                imageCopy.imageExtent.height = std::max(1u, srcTexture->desc.height >> mip);
+                imageCopy.imageExtent.depth = std::max(1u, srcTexture->desc.depth >> mip);
+            }
+
+            const char *problem = nullptr;
+            if (srcTexture->desc.multisampling.sampleCount > RenderSampleCount::COUNT_1) {
+                problem = "a multisampled source cannot be copied to a buffer; resolve it first";
+            }
+            else if ((srcTexture->desc.format == RenderFormat::D24_UNORM_S8_UINT) && (srcTexture->imageFormat != VK_FORMAT_D24_UNORM_S8_UINT)) {
+                problem = "the source is a D24 texture backed by a D32 format, whose depth values a buffer copy would not convert";
+            }
+            else if (texelBytes != aspectBytes) {
+                problem = "the footprint's texel size does not match the copied aspect";
+            }
+            else if (((dstX % blockWidth) != 0) || ((dstY % blockWidth) != 0)) {
+                problem = "the destination position is not a multiple of the block size";
+            }
+            else if ((uint64_t(dstX) + imageCopy.imageExtent.width > footprintWidth) || (uint64_t(dstY) + imageCopy.imageExtent.height > footprintHeight) || (uint64_t(dstZ) + imageCopy.imageExtent.depth > dstLocation.placedFootprint.depth) || (imageCopy.imageExtent.width > imageCopy.bufferRowLength)) {
+                problem = "the copied region does not fit the destination footprint";
+            }
+
+            if (problem != nullptr) {
+                fail(VK_ERROR_UNKNOWN, problem);
+                return;
+            }
+
+            const uint64_t rowBytes = uint64_t(imageCopy.bufferRowLength / blockWidth) * texelBytes;
+            const uint64_t sliceBytes = rowBytes * (imageCopy.bufferImageHeight / blockWidth);
+            imageCopy.bufferOffset = dstLocation.placedFootprint.offset + dstZ * sliceBytes + (dstY / blockWidth) * rowBytes + (dstX / blockWidth) * uint64_t(texelBytes);
+            if (((imageCopy.imageSubresource.aspectMask & (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)) != 0) && ((imageCopy.bufferOffset % 4) != 0)) {
+                fail(VK_ERROR_UNKNOWN, "a depth or stencil copy needs a buffer offset that is a multiple of 4");
+                return;
+            }
+
+            vkCmdCopyImageToBuffer(vk, srcTexture->vk, toImageLayout(srcTexture->textureLayout), dstBuffer->vk, 1, &imageCopy);
+        }
         else {
+            assert(dstLocation.type == RenderTextureCopyType::SUBRESOURCE);
+            assert(srcLocation.type == RenderTextureCopyType::SUBRESOURCE);
+
             VkImageCopy imageCopy = {};
             imageCopy.srcSubresource.aspectMask = toAspectFlags(srcTexture->desc.format, srcTexture->desc.flags);
             imageCopy.srcSubresource.baseArrayLayer = srcLocation.subresource.arrayIndex;
@@ -3316,6 +4162,10 @@ namespace plume {
     }
 
     void VulkanCommandList::copyBuffer(const RenderBuffer *dstBuffer, const RenderBuffer *srcBuffer) {
+        if (recordingResult != VK_SUCCESS) {
+            return;
+        }
+
         endActiveRenderPass();
 
         assert(dstBuffer != nullptr);
@@ -3331,6 +4181,10 @@ namespace plume {
     }
 
     void VulkanCommandList::copyTexture(const RenderTexture *dstTexture, const RenderTexture *srcTexture) {
+        if (recordingResult != VK_SUCCESS) {
+            return;
+        }
+
         endActiveRenderPass();
 
         assert(dstTexture != nullptr);
@@ -3367,10 +4221,18 @@ namespace plume {
     }
 
     void VulkanCommandList::resolveTexture(const RenderTexture *dstTexture, const RenderTexture *srcTexture) {
+        if (recordingResult != VK_SUCCESS) {
+            return;
+        }
+
         resolveTextureRegion(dstTexture, 0, 0, srcTexture, nullptr, RenderResolveMode::AVERAGE);
     }
 
     void VulkanCommandList::resolveTextureRegion(const RenderTexture *dstTexture, uint32_t dstX, uint32_t dstY, const RenderTexture *srcTexture, const RenderRect *srcRect, RenderResolveMode resolveMode) {
+        if (recordingResult != VK_SUCCESS) {
+            return;
+        }
+
         assert(dstTexture != nullptr);
         assert(srcTexture != nullptr);
         assert(resolveMode == RenderResolveMode::AVERAGE && "Vulkan only supports AVERAGE resolve mode.");
@@ -3417,6 +4279,10 @@ namespace plume {
     }
     
     void VulkanCommandList::buildBottomLevelAS(const RenderAccelerationStructure *dstAccelerationStructure, RenderBufferReference scratchBuffer, const RenderBottomLevelASBuildInfo &buildInfo) {
+        if (recordingResult != VK_SUCCESS) {
+            return;
+        }
+
         assert(dstAccelerationStructure != nullptr);
         assert(scratchBuffer.ref != nullptr);
 
@@ -3451,6 +4317,10 @@ namespace plume {
     }
 
     void VulkanCommandList::buildTopLevelAS(const RenderAccelerationStructure *dstAccelerationStructure, RenderBufferReference scratchBuffer, RenderBufferReference instancesBuffer, const RenderTopLevelASBuildInfo &buildInfo) {
+        if (recordingResult != VK_SUCCESS) {
+            return;
+        }
+
         assert(dstAccelerationStructure != nullptr);
         assert(scratchBuffer.ref != nullptr);
         assert(instancesBuffer.ref != nullptr);
@@ -3500,10 +4370,18 @@ namespace plume {
     }
 
     void VulkanCommandList::discardTexture(const RenderTexture* texture) {
+        if (recordingResult != VK_SUCCESS) {
+            return;
+        }
+
         // Not required in Vulkan.
     }
 
     void VulkanCommandList::resetQueryPool(const RenderQueryPool *queryPool, uint32_t queryFirstIndex, uint32_t queryCount) {
+        if (recordingResult != VK_SUCCESS) {
+            return;
+        }
+
         assert(queryPool != nullptr);
 
         const VulkanQueryPool *interfaceQueryPool = static_cast<const VulkanQueryPool *>(queryPool);
@@ -3511,6 +4389,10 @@ namespace plume {
     }
 
     void VulkanCommandList::writeTimestamp(const RenderQueryPool *queryPool, uint32_t queryIndex) {
+        if (recordingResult != VK_SUCCESS) {
+            return;
+        }
+
         assert(queryPool != nullptr);
 
         const VulkanQueryPool *interfaceQueryPool = static_cast<const VulkanQueryPool *>(queryPool);
@@ -3542,7 +4424,10 @@ namespace plume {
     void VulkanCommandList::setDescriptorSet(VkPipelineBindPoint bindPoint, const VulkanPipelineLayout *pipelineLayout, const RenderDescriptorSet *descriptorSet, uint32_t setIndex) {
         assert(pipelineLayout != nullptr);
         assert(descriptorSet != nullptr);
-        assert(setIndex < pipelineLayout->descriptorSetLayouts.size());
+        if ((pipelineLayout == nullptr) || (descriptorSet == nullptr) || (setIndex >= pipelineLayout->descriptorSetLayouts.size())) {
+            fail(VK_ERROR_UNKNOWN, "descriptor set bound without a layout slot");
+            return;
+        }
 
         const VulkanDescriptorSet *interfaceSet = static_cast<const VulkanDescriptorSet *>(descriptorSet);
         vkCmdBindDescriptorSets(vk, bindPoint, pipelineLayout->vk, setIndex, 1, &interfaceSet->vk, 0, nullptr);
@@ -3674,10 +4559,43 @@ namespace plume {
             submitFence = interfaceFence->vk;
         }
 
-        VkResult res;
+        // A rejected batch must be recorded again. Undo its tracked barrier changes in reverse order.
+        const auto refuse = [&](VkResult code)
         {
-            const std::scoped_lock queueLock(*queue->mutex);
-            res = vkQueueSubmit(queue->vk, 1, &submitInfo, submitFence);
+            for (uint32_t i = commandListCount; i > 0; i--) {
+                VulkanCommandList *list = const_cast<VulkanCommandList *>(static_cast<const VulkanCommandList *>(commandLists[i - 1]));
+                list->undoBarrierTracking();
+                if (list->recordingResult == VK_SUCCESS) {
+                    list->recordingResult = code;
+                }
+            }
+        };
+
+        VkResult res = VK_SUCCESS;
+        for (uint32_t i = 0; (i < commandListCount) && (res == VK_SUCCESS); i++) {
+            res = static_cast<const VulkanCommandList *>(commandLists[i])->recordingResult;
+        }
+
+        if (res != VK_SUCCESS) {
+            fprintf(stderr, "Submission refused: a command list failed to record with error code 0x%X.\n", res);
+            refuse(res);
+        }
+        else {
+            {
+                const std::scoped_lock queueLock(*queue->mutex);
+                res = vkQueueSubmit(queue->vk, 1, &submitInfo, submitFence);
+            }
+
+            device->noteResult(res);
+
+            if (res != VK_SUCCESS) {
+                fprintf(stderr, "vkQueueSubmit failed with error code 0x%X.\n", res);
+
+                // Out-of-memory errors leave resources unchanged, so tracking can roll back. Device loss offers no retry.
+                if ((res == VK_ERROR_OUT_OF_HOST_MEMORY) || (res == VK_ERROR_OUT_OF_DEVICE_MEMORY)) {
+                    refuse(res);
+                }
+            }
         }
 
         RenderSubmitResult result;
@@ -3688,7 +4606,6 @@ namespace plume {
         }
 
         if (res != VK_SUCCESS) {
-            fprintf(stderr, "vkQueueSubmit failed with error code 0x%X.\n", res);
             result.status = (res == VK_ERROR_DEVICE_LOST) ? RenderSubmitStatus::DEVICE_LOST : RenderSubmitStatus::FAILED;
             return result;
         }
@@ -3701,7 +4618,24 @@ namespace plume {
         assert(fence != nullptr);
 
         VulkanCommandFence *interfaceFence = static_cast<VulkanCommandFence *>(fence);
-        VkResult res = vkWaitForFences(device->vk, 1, &interfaceFence->vk, VK_TRUE, UINT64_MAX);
+        const VkResult submitResult = interfaceFence->submitResult.load(std::memory_order_relaxed);
+        if (submitResult != VK_SUCCESS) {
+            fprintf(stderr, "waitForCommandFence: the submission that should signal the fence failed with error code 0x%X.\n", submitResult);
+            return;
+        }
+
+        // A concurrent submit failure can leave this fence unsignaled. Recheck the result every 100 ms.
+        constexpr uint64_t SliceNs = 100ULL * 1000000ULL;
+        VkResult res = VK_TIMEOUT;
+        while (res == VK_TIMEOUT) {
+            res = vkWaitForFences(device->vk, 1, &interfaceFence->vk, VK_TRUE, SliceNs);
+            device->noteResult(res);
+            if ((res == VK_TIMEOUT) && (interfaceFence->submitResult.load(std::memory_order_relaxed) != VK_SUCCESS)) {
+                fprintf(stderr, "waitForCommandFence: the submission that should signal the fence failed.\n");
+                return;
+            }
+        }
+
         if (res != VK_SUCCESS) {
             fprintf(stderr, "vkWaitForFences failed with error code 0x%X.\n", res);
             return;
@@ -3724,6 +4658,7 @@ namespace plume {
         }
 
         const VkResult res = vkWaitForFences(device->vk, 1, &interfaceFence->vk, VK_TRUE, timeoutNs);
+        device->noteResult(res);
         result.nativeCode = int32_t(res);
         switch (res) {
         case VK_SUCCESS:
@@ -4236,7 +5171,31 @@ namespace plume {
         capabilities.maxTextureSize = physicalDeviceProperties.limits.maxImageDimension2D;
         capabilities.preferHDR = memoryHeapSize > (512 * 1024 * 1024);
         capabilities.dynamicDepthBias = true;
+        capabilities.dynamicStencilReference = true;
+        capabilities.sampleMaskSupported = true;
+        capabilities.dynamicBlendConstants = true;
+        // Format lists require Vulkan 1.2. Portability devices must also permit view format reinterpretation.
+        capabilities.castableFormats = (physicalDeviceProperties.apiVersion >= VK_API_VERSION_1_2) && (!portabilityFound || (portabilityFeatures.imageViewFormatReinterpretation == VK_TRUE));
+        capabilities.mappedRangeFlush = true;
+        capabilities.samplerBorderColor = true;
+        capabilities.checkedSwapChainResize = true;
+        capabilities.deviceLostReporting = true;
+        capabilities.validationLayerSwitch = true;
         capabilities.queryPools = true;
+
+        VkFormatProperties depth24Properties = {};
+        vkGetPhysicalDeviceFormatProperties(physicalDevice, VK_FORMAT_D24_UNORM_S8_UINT, &depth24Properties);
+        // Depth targets need every usage requested by VulkanTexture.
+        const VkFormatFeatureFlags depth24Required = VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_TRANSFER_SRC_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
+        if ((depth24Properties.optimalTilingFeatures & depth24Required) == depth24Required) {
+            depth24Stencil8Format = VK_FORMAT_D24_UNORM_S8_UINT;
+            capabilities.depth24Stencil8 = true;
+        }
+        // Combined depth-stencil formats must support both attachment and sampling for stencil views.
+        VkFormatProperties depth32Stencil8Properties = {};
+        vkGetPhysicalDeviceFormatProperties(physicalDevice, VK_FORMAT_D32_SFLOAT_S8_UINT, &depth32Stencil8Properties);
+        const VkFormatFeatureFlags stencilViewRequired = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT;
+        capabilities.stencilView = (depth32Stencil8Properties.optimalTilingFeatures & stencilViewRequired) == stencilViewRequired;
         capabilities.uma = (description.type == RenderDeviceType::INTEGRATED) && hasHostVisibleDeviceLocalMemory;
         capabilities.gpuUploadHeap = capabilities.uma;
 
@@ -4513,6 +5472,10 @@ namespace plume {
         copyGroupData(tableInfo.groups.callable, groups.callable);
     }
 
+    VkFormat VulkanDevice::toVkFormat(RenderFormat format) const {
+        return (format == RenderFormat::D24_UNORM_S8_UINT) ? depth24Stencil8Format : toVk(format);
+    }
+
     const RenderDeviceCapabilities &VulkanDevice::getCapabilities() const {
         return capabilities;
     }
@@ -4548,6 +5511,17 @@ namespace plume {
         return vk != nullptr;
     }
 
+    void VulkanDevice::noteResult(VkResult result) {
+        if (result == VK_ERROR_DEVICE_LOST) {
+            deviceLost.store(true, std::memory_order_relaxed);
+        }
+    }
+
+    VkResult VulkanDevice::getDeviceLostReason() {
+        // Track returned errors because querying an unused object can succeed after device loss.
+        return deviceLost.load(std::memory_order_relaxed) ? VK_ERROR_DEVICE_LOST : VK_SUCCESS;
+    }
+
     bool VulkanDevice::beginCapture() {
         assert(false && "Captures are not currently implemented in Vulkan.");
         return false;
@@ -4561,9 +5535,9 @@ namespace plume {
     // VulkanInterface
 
 #if defined(PLUME_SDL2_VULKAN_ENABLED)
-    VulkanInterface::VulkanInterface(RenderWindow sdlWindow) {
+    VulkanInterface::VulkanInterface(RenderWindow sdlWindow, const VulkanInterfaceOptions *options) {
 #else
-    VulkanInterface::VulkanInterface() {
+    VulkanInterface::VulkanInterface(const VulkanInterfaceOptions *options) {
 #endif
         VkResult res = volkInitialize();
         if (res != VK_SUCCESS) {
@@ -4665,24 +5639,38 @@ namespace plume {
         createInfo.ppEnabledExtensionNames = enabledExtensions.data();
         createInfo.enabledExtensionCount = uint32_t(enabledExtensions.size());
 
+        // Explicit options override the build default for validation.
 #   ifdef VULKAN_VALIDATION_LAYER_ENABLED
-        // Search for validation layer and enabled it.
-        uint32_t layerCount;
-        vkEnumerateInstanceLayerProperties(&layerCount, nullptr);
-
-        std::vector<VkLayerProperties> availableLayers(layerCount);
-        vkEnumerateInstanceLayerProperties(&layerCount, availableLayers.data());
-        
+        const bool buildEnablesValidation = true;
+#   else
+        const bool buildEnablesValidation = false;
+#   endif
+        const bool wantValidation = (options != nullptr) ? options->validationLayer : buildEnablesValidation;
         const char validationLayerName[] = "VK_LAYER_KHRONOS_validation";
         const char *enabledLayerNames[] = { validationLayerName };
-        for (const VkLayerProperties &layerProperties : availableLayers) {
-            if (strcmp(layerProperties.layerName, validationLayerName) == 0) {
-                createInfo.ppEnabledLayerNames = enabledLayerNames;
-                createInfo.enabledLayerCount = 1;
-                break;
+        if (wantValidation) {
+            // Search for validation layer and enabled it.
+            uint32_t layerCount = 0;
+            vkEnumerateInstanceLayerProperties(&layerCount, nullptr);
+
+            std::vector<VkLayerProperties> availableLayers(layerCount);
+            vkEnumerateInstanceLayerProperties(&layerCount, availableLayers.data());
+
+            for (const VkLayerProperties &layerProperties : availableLayers) {
+                if (strcmp(layerProperties.layerName, validationLayerName) == 0) {
+                    createInfo.ppEnabledLayerNames = enabledLayerNames;
+                    createInfo.enabledLayerCount = 1;
+                    validationLayerEnabled = true;
+                    break;
+                }
+            }
+
+            if (!validationLayerEnabled && (options != nullptr)) {
+                refusal = "The Vulkan validation layer VK_LAYER_KHRONOS_validation is not installed.";
+                fprintf(stderr, "%s\n", refusal.c_str());
+                return;
             }
         }
-#   endif
         
         res = vkCreateInstance(&createInfo, nullptr, &instance);
         if (res != VK_SUCCESS) {
@@ -4743,9 +5731,27 @@ namespace plume {
         std::unique_ptr<VulkanInterface> createdInterface = std::make_unique<VulkanInterface>(sdlWindow);
         return createdInterface->isValid() ? std::move(createdInterface) : nullptr;
     }
+
+    std::unique_ptr<RenderInterface> CreateVulkanInterface(RenderWindow sdlWindow, const VulkanInterfaceOptions &options, std::string *refusal) {
+        std::unique_ptr<VulkanInterface> createdInterface = std::make_unique<VulkanInterface>(sdlWindow, &options);
+        if (refusal != nullptr) {
+            *refusal = createdInterface->refusal;
+        }
+
+        return createdInterface->isValid() ? std::move(createdInterface) : nullptr;
+    }
 #else
     std::unique_ptr<RenderInterface> CreateVulkanInterface() {
         std::unique_ptr<VulkanInterface> createdInterface = std::make_unique<VulkanInterface>();
+        return createdInterface->isValid() ? std::move(createdInterface) : nullptr;
+    }
+
+    std::unique_ptr<RenderInterface> CreateVulkanInterface(const VulkanInterfaceOptions &options, std::string *refusal) {
+        std::unique_ptr<VulkanInterface> createdInterface = std::make_unique<VulkanInterface>(&options);
+        if (refusal != nullptr) {
+            *refusal = createdInterface->refusal;
+        }
+
         return createdInterface->isValid() ? std::move(createdInterface) : nullptr;
     }
 #endif

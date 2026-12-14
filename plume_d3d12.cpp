@@ -7,6 +7,7 @@
 
 #include "plume_d3d12.h"
 
+#include <algorithm>
 #include <chrono>
 #include <unordered_set>
 
@@ -149,6 +150,8 @@ namespace plume {
             // In order to be able to create both depth-stencil and shader resource views,
             // we must use R32G8X24_TYPELESS as the base type and specialize later.
             return DXGI_FORMAT_R32G8X24_TYPELESS;
+        case RenderFormat::D24_UNORM_S8_UINT:
+            return DXGI_FORMAT_R24G8_TYPELESS;
         case RenderFormat::R32_FLOAT:
             return DXGI_FORMAT_R32_FLOAT;
         case RenderFormat::R32_UINT:
@@ -248,7 +251,22 @@ namespace plume {
             // Specialize into depth view of depth-stencil texture.
             return DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS;
         }
+        if (dxgiFormat == DXGI_FORMAT_R24G8_TYPELESS) {
+            return DXGI_FORMAT_R24_UNORM_X8_TYPELESS;
+        }
         return dxgiFormat;
+    }
+
+    static DXGI_FORMAT toDXGIStencilView(RenderFormat format) {
+        const DXGI_FORMAT dxgiFormat = toDXGI(format);
+        if (dxgiFormat == DXGI_FORMAT_R32G8X24_TYPELESS) {
+            return DXGI_FORMAT_X32_TYPELESS_G8X24_UINT;
+        }
+        if (dxgiFormat == DXGI_FORMAT_R24G8_TYPELESS) {
+            return DXGI_FORMAT_X24_TYPELESS_G8_UINT;
+        }
+        assert(false && "The format has no stencil plane.");
+        return DXGI_FORMAT_UNKNOWN;
     }
 
     static DXGI_FORMAT toDXGIDepthStencilView(RenderFormat format) {
@@ -256,6 +274,9 @@ namespace plume {
         if (dxgiFormat == DXGI_FORMAT_R32G8X24_TYPELESS) {
             // Specialize into full depth-stencil view.
             return DXGI_FORMAT_D32_FLOAT_S8X24_UINT;
+        }
+        if (dxgiFormat == DXGI_FORMAT_R24G8_TYPELESS) {
+            return DXGI_FORMAT_D24_UNORM_S8_UINT;
         }
         return dxgiFormat;
     }
@@ -1146,10 +1167,12 @@ namespace plume {
                             srvDesc.Texture2DArray.MostDetailedMip = interfaceTextureView->mipSlice;
                             srvDesc.Texture2DArray.FirstArraySlice = interfaceTextureView->arrayIndex;
                             srvDesc.Texture2DArray.ArraySize = interfaceTextureView->arraySize;
+                            srvDesc.Texture2DArray.PlaneSlice = interfaceTextureView->planeSlice;
                         } else {
                             srvDesc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
                             srvDesc.Texture2D.MipLevels = interfaceTextureView->mipLevels;
                             srvDesc.Texture2D.MostDetailedMip = interfaceTextureView->mipSlice;
+                            srvDesc.Texture2D.PlaneSlice = interfaceTextureView->planeSlice;
                         }
                     }
 
@@ -1180,7 +1203,37 @@ namespace plume {
                 setSRV(descriptorIndex, nativeResource, &srvDesc);
             }
             else if (nativeResource != nullptr) {
-                setSRV(descriptorIndex, nativeResource, nullptr);
+                const RenderTextureDesc &textureDesc = interfaceTexture->desc;
+                const DXGI_FORMAT resourceFormat = toDXGI(textureDesc.format);
+                const DXGI_FORMAT viewFormat = toDXGITextureView(textureDesc.format);
+                const bool typelessDepth = (resourceFormat == DXGI_FORMAT_R24G8_TYPELESS) || (resourceFormat == DXGI_FORMAT_R32G8X24_TYPELESS);
+                if (typelessDepth && (textureDesc.dimension == RenderTextureDimension::TEXTURE_2D)) {
+                    // Sampling a typeless depth-stencil resource requires an explicit view format.
+                    const UINT mipLevels = (textureDesc.mipLevels == 0) ? UINT(-1) : textureDesc.mipLevels;
+                    D3D12_SHADER_RESOURCE_VIEW_DESC srvDesc = {};
+                    srvDesc.Format = viewFormat;
+                    srvDesc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+                    const bool isMSAA = (textureDesc.multisampling.sampleCount > RenderSampleCount::COUNT_1);
+                    if (isMSAA) {
+                        if (textureDesc.arraySize > 1) {
+                            srvDesc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DMSARRAY;
+                            srvDesc.Texture2DMSArray.ArraySize = textureDesc.arraySize;
+                        } else {
+                            srvDesc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DMS;
+                        }
+                    } else if (textureDesc.arraySize > 1) {
+                        srvDesc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DARRAY;
+                        srvDesc.Texture2DArray.MipLevels = mipLevels;
+                        srvDesc.Texture2DArray.ArraySize = textureDesc.arraySize;
+                    } else {
+                        srvDesc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+                        srvDesc.Texture2D.MipLevels = mipLevels;
+                    }
+                    setSRV(descriptorIndex, nativeResource, &srvDesc);
+                }
+                else {
+                    setSRV(descriptorIndex, nativeResource, nullptr);
+                }
             }
             else {
                 D3D12_SHADER_RESOURCE_VIEW_DESC srvDesc = {};
@@ -1682,7 +1735,7 @@ namespace plume {
             const D3D12TextureView *interfaceTextureView = static_cast<const D3D12TextureView *>(desc.depthAttachmentView);
             const D3D12Texture *interfaceTexture = interfaceTextureView ? interfaceTextureView->texture : static_cast<const D3D12Texture *>(desc.depthAttachment);
             assert((interfaceTexture->desc.flags & RenderTextureFlag::DEPTH_TARGET) && "Depth attachment must be a depth target.");
-            createDepthStencilHeap(interfaceTexture, interfaceTextureView, desc.depthAttachmentReadOnly);
+            createDepthStencilHeap(interfaceTexture, interfaceTextureView, desc.depthAttachmentReadOnly, desc.depthAttachmentStencilReadOnly);
 
             if (desc.colorAttachmentsCount == 0) {
                 width = interfaceTexture->desc.width;
@@ -1818,7 +1871,7 @@ namespace plume {
         colorTargetAllocatorOffsets.emplace_back(targetAllocatorOffset);
     }
 
-    void D3D12Framebuffer::createDepthStencilHeap(const D3D12Texture* texture, const D3D12TextureView* textureView, const bool readOnly) {
+    void D3D12Framebuffer::createDepthStencilHeap(const D3D12Texture* texture, const D3D12TextureView* textureView, const bool readOnly, const bool stencilReadOnly) {
         const uint32_t targetAllocatorOffset = device->depthTargetHeapAllocator->allocate(1);
         if (targetAllocatorOffset == D3D12DescriptorHeapAllocator::INVALID_OFFSET) {
             fprintf(stderr, "Allocator was unable to find free space for the set.");
@@ -1915,6 +1968,9 @@ namespace plume {
 
         if (readOnly) {
             dsvDesc.Flags = D3D12_DSV_FLAG_READ_ONLY_DEPTH;
+            if (stencilReadOnly) {
+                dsvDesc.Flags |= D3D12_DSV_FLAG_READ_ONLY_STENCIL;
+            }
         }
 
         const D3D12_CPU_DESCRIPTOR_HANDLE cpuHandle = device->depthTargetHeapAllocator->getCPUHandleAt(targetAllocatorOffset);
@@ -2044,6 +2100,8 @@ namespace plume {
         commandAllocator->Reset();
         d3d->Reset(commandAllocator, nullptr);
         open = true;
+        blendConstantsSet = false;
+        std::fill(activeBlendConstants, activeBlendConstants + 4, 1.0f);
     }
 
     void D3D12CommandList::end() {
@@ -2061,6 +2119,9 @@ namespace plume {
         activeGraphicsPipeline = nullptr;
         activeTopology = D3D_PRIMITIVE_TOPOLOGY_UNDEFINED;
         activeStencilRef = 0;
+        dynamicStencilRefSet = false;
+        blendConstantsSet = false;
+        std::fill(activeBlendConstants, activeBlendConstants + 4, 1.0f);
         descriptorHeapsSet = false;
     }
     
@@ -2182,6 +2243,7 @@ namespace plume {
         assert(activeGraphicsPipelineLayout != nullptr);
         checkTopology();
         checkStencilRef();
+        checkBlendConstants();
         checkFramebufferSamplePositions();
 
         d3d->DrawInstanced(vertexCountPerInstance, instanceCount, startVertexLocation, startInstanceLocation);
@@ -2191,6 +2253,7 @@ namespace plume {
         assert(activeGraphicsPipelineLayout != nullptr);
         checkTopology();
         checkStencilRef();
+        checkBlendConstants();
         checkFramebufferSamplePositions();
 
         d3d->DrawIndexedInstanced(indexCountPerInstance, instanceCount, startIndexLocation, baseVertexLocation, startInstanceLocation);
@@ -2408,6 +2471,17 @@ namespace plume {
 #   else
         assert(false && "Dynamic depth bias is unsupported without the Agility SDK.");
 #   endif
+    }
+
+    void D3D12CommandList::setStencilReference(uint32_t reference) {
+        dynamicStencilRef = reference;
+        dynamicStencilRefSet = true;
+    }
+
+    void D3D12CommandList::setBlendConstants(const float *rgba) {
+        assert(rgba != nullptr);
+        std::copy(rgba, rgba + 4, blendConstants);
+        blendConstantsSet = true;
     }
 
     void D3D12CommandList::clearColor(uint32_t attachmentIndex, RenderColor colorValue, const RenderRect *clearRects, uint32_t clearRectsCount) {
@@ -2632,12 +2706,25 @@ namespace plume {
         assert(activeGraphicsPipeline->type == D3D12Pipeline::Type::Graphics);
 
         const D3D12GraphicsPipeline *graphicsPipeline = static_cast<const D3D12GraphicsPipeline *>(activeGraphicsPipeline);
-        if (activeStencilRef != graphicsPipeline->stencilRef) {
-            d3d->OMSetStencilRef(graphicsPipeline->stencilRef);
-            activeStencilRef = graphicsPipeline->stencilRef;
+        const uint32_t wantedRef = (graphicsPipeline->dynamicStencilRef && dynamicStencilRefSet) ? dynamicStencilRef : graphicsPipeline->stencilRef;
+        if (activeStencilRef != wantedRef) {
+            d3d->OMSetStencilRef(wantedRef);
+            activeStencilRef = wantedRef;
         }
     }
     
+    void D3D12CommandList::checkBlendConstants() {
+        assert(activeGraphicsPipeline != nullptr);
+
+        // Restore the D3D12 default (1, 1, 1, 1) when switching to a static pipeline.
+        static const float defaultConstants[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
+        const float *wanted = (activeGraphicsPipeline->dynamicBlendConstants && blendConstantsSet) ? blendConstants : defaultConstants;
+        if (!std::equal(wanted, wanted + 4, activeBlendConstants)) {
+            d3d->OMSetBlendFactor(wanted);
+            std::copy(wanted, wanted + 4, activeBlendConstants);
+        }
+    }
+
     void D3D12CommandList::checkFramebufferSamplePositions() {
         if (!targetFramebufferSamplePositionsSet && (targetFramebuffer != nullptr)) {
             if (targetFramebuffer->depthTarget != nullptr) {
@@ -3109,7 +3196,8 @@ namespace plume {
 
         this->texture = texture;
         this->desc = desc;
-        this->format = toDXGITextureView(desc.format);
+        this->format = desc.stencilPlane ? toDXGIStencilView(desc.format) : toDXGITextureView(desc.format);
+        this->planeSlice = desc.stencilPlane ? 1 : 0;
         this->dimension = desc.dimension;
         this->mipLevels = std::min(desc.mipLevels, texture->desc.mipLevels - desc.mipSlice);
         this->mipSlice = desc.mipSlice;
@@ -3151,11 +3239,45 @@ namespace plume {
 
         D3D12_CLEAR_VALUE optimizedClearValue;
         if (desc.optimizedClearValue != nullptr) {
-            optimizedClearValue.Format = toDXGI(desc.optimizedClearValue->format);
+            // The optimized clear value must match the typed depth-stencil view.
+            optimizedClearValue.Format = RenderFormatIsDepth(desc.optimizedClearValue->format) ? toDXGIDepthStencilView(desc.optimizedClearValue->format) : toDXGI(desc.optimizedClearValue->format);
             memcpy(optimizedClearValue.Color, desc.optimizedClearValue->color.rgba, sizeof(optimizedClearValue.Color));
         }
 
-        HRESULT res = device->allocator->CreateResource(&allocationDesc, &resourceDesc, resourceStates, (desc.optimizedClearValue != nullptr) ? &optimizedClearValue : nullptr, &allocation, IID_PPV_ARGS(&d3d));
+        HRESULT res;
+        if (desc.castableFormatsCount == 0) {
+            res = device->allocator->CreateResource(&allocationDesc, &resourceDesc, resourceStates, (desc.optimizedClearValue != nullptr) ? &optimizedClearValue : nullptr, &allocation, IID_PPV_ARGS(&d3d));
+        }
+        else if (!device->capabilities.castableFormats) {
+            fprintf(stderr, "Castable texture formats are not supported by this device.\n");
+            return;
+        }
+        else {
+#       ifdef __ID3D12Device12_INTERFACE_DEFINED__
+            // COMMON lets legacy resource barriers take over from the initial enhanced layout.
+            assert(desc.castableFormats != nullptr);
+            D3D12_RESOURCE_DESC1 resourceDesc1 = {};
+            resourceDesc1.Dimension = resourceDesc.Dimension;
+            resourceDesc1.Width = resourceDesc.Width;
+            resourceDesc1.Height = resourceDesc.Height;
+            resourceDesc1.DepthOrArraySize = resourceDesc.DepthOrArraySize;
+            resourceDesc1.MipLevels = resourceDesc.MipLevels;
+            resourceDesc1.Format = resourceDesc.Format;
+            resourceDesc1.SampleDesc = resourceDesc.SampleDesc;
+            resourceDesc1.Layout = resourceDesc.Layout;
+            resourceDesc1.Flags = resourceDesc.Flags;
+            std::vector<DXGI_FORMAT> castableFormats(desc.castableFormatsCount);
+            for (uint32_t i = 0; i < desc.castableFormatsCount; i++) {
+                castableFormats[i] = toDXGI(desc.castableFormats[i]);
+            }
+
+            res = device->allocator->CreateResource3(&allocationDesc, &resourceDesc1, D3D12_BARRIER_LAYOUT_COMMON, (desc.optimizedClearValue != nullptr) ? &optimizedClearValue : nullptr, desc.castableFormatsCount, castableFormats.data(), &allocation, IID_PPV_ARGS(&d3d));
+#       else
+            fprintf(stderr, "Castable texture formats need a Windows SDK that declares ID3D12Device12.\n");
+            return;
+#       endif
+        }
+
         if (FAILED(res)) {
             fprintf(stderr, "CreateResource failed with error code 0x%lX.\n", res);
             return;
@@ -3373,7 +3495,7 @@ namespace plume {
         psoDesc.GS.BytecodeLength = (geometryShader != nullptr) ? geometryShader->d3d.size() : 0;
         psoDesc.PS.pShaderBytecode = (pixelShader != nullptr) ? pixelShader->d3d.data() : nullptr;
         psoDesc.PS.BytecodeLength = (pixelShader != nullptr) ? pixelShader->d3d.size() : 0;
-        psoDesc.SampleMask = UINT_MAX;
+        psoDesc.SampleMask = desc.sampleMask;
         psoDesc.SampleDesc.Count = desc.multisampling.sampleCount;
         if (desc.primitiveTopology == RenderPrimitiveTopology::LINE_STRIP || desc.primitiveTopology == RenderPrimitiveTopology::TRIANGLE_STRIP) {
             psoDesc.IBStripCutValue = D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_0xFFFF;
@@ -3425,8 +3547,23 @@ namespace plume {
         psoDesc.DepthStencilState.BackFace.StencilPassOp = toD3D12(desc.stencilBackFace.passOp);
         psoDesc.DepthStencilState.BackFace.StencilFunc = toD3D12(desc.stencilBackFace.compareFunction);
         stencilRef = desc.stencilReference;
+        dynamicStencilRef = desc.dynamicStencilReferenceEnabled;
+        dynamicBlendConstants = desc.dynamicBlendConstantsEnabled;
         psoDesc.NumRenderTargets = desc.renderTargetCount;
         psoDesc.BlendState.AlphaToCoverageEnable = desc.alphaToCoverageEnabled;
+
+        // D3D12 requires independent blending for different target states. Logic operations
+        // exclude independent blending, so all targets share the first state in that case.
+        for (uint32_t i = 1; (i < desc.renderTargetCount) && !desc.logicOpEnabled; i++) {
+            const RenderBlendDesc &first = desc.renderTargetBlend[0];
+            const RenderBlendDesc &other = desc.renderTargetBlend[i];
+            if ((first.blendEnabled != other.blendEnabled) || (first.srcBlend != other.srcBlend) || (first.dstBlend != other.dstBlend) || (first.blendOp != other.blendOp) ||
+                (first.srcBlendAlpha != other.srcBlendAlpha) || (first.dstBlendAlpha != other.dstBlendAlpha) || (first.blendOpAlpha != other.blendOpAlpha) ||
+                (first.renderTargetWriteMask != other.renderTargetWriteMask)) {
+                psoDesc.BlendState.IndependentBlendEnable = TRUE;
+                break;
+            }
+        }
 
         for (uint32_t i = 0; i < desc.renderTargetCount; i++) {
             psoDesc.RTVFormats[i] = toDXGI(desc.renderTargetFormat[i]);
@@ -3986,6 +4123,26 @@ namespace plume {
                 samplePositionsOption = d3d12Options2.ProgrammableSamplePositionsTier >= D3D12_PROGRAMMABLE_SAMPLE_POSITIONS_TIER_1;
             }
 
+            // The allocator needs ID3D12Device10 for creation and ID3D12Device12 for sizing.
+            // Castable formats also require enhanced barriers and relaxed format casting.
+            bool castableFormatsOption = false;
+#       ifdef __ID3D12Device12_INTERFACE_DEFINED__
+            D3D12_FEATURE_DATA_D3D12_OPTIONS12 d3d12Options12 = {};
+            res = deviceOption->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS12, &d3d12Options12, sizeof(d3d12Options12));
+            if (SUCCEEDED(res) && d3d12Options12.EnhancedBarriersSupported && d3d12Options12.RelaxedFormatCastingSupported) {
+                ID3D12Device10 *device10 = nullptr;
+                ID3D12Device12 *device12 = nullptr;
+                if (SUCCEEDED(deviceOption->QueryInterface(IID_PPV_ARGS(&device10)))) {
+                    if (SUCCEEDED(deviceOption->QueryInterface(IID_PPV_ARGS(&device12)))) {
+                        castableFormatsOption = true;
+                        device12->Release();
+                    }
+
+                    device10->Release();
+                }
+            }
+#       endif
+
             // Determine if the device supports raytracing.
             bool rtSupportOption = false;
             bool rtStateUpdateSupportOption = false;
@@ -4051,6 +4208,16 @@ namespace plume {
                 capabilities.resolveModes = samplePositionsOption; // Resolve modes require sample positions support.
                 capabilities.triangleFan = triangleFanSupportOption;
                 capabilities.dynamicDepthBias = dynamicDepthBiasOption;
+                capabilities.dynamicStencilReference = true;
+                capabilities.sampleMaskSupported = true;
+                capabilities.dynamicBlendConstants = true;
+                capabilities.castableFormats = castableFormatsOption;
+                capabilities.stencilView = true;
+                capabilities.mappedRangeFlush = true;
+                capabilities.samplerBorderColor = true;
+                capabilities.checkedSwapChainResize = true;
+                capabilities.deviceLostReporting = true;
+                capabilities.depth24Stencil8 = true;
                 capabilities.uma = uma;
 
                 // Pretend GPU Upload heaps are supported if UMA is supported, as

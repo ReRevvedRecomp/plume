@@ -161,7 +161,7 @@ namespace plume {
         uint32_t getWidth() const override;
         uint32_t getHeight() const override;
         void createRenderTargetHeap(const D3D12Texture* texture, const D3D12TextureView* textureView);
-        void createDepthStencilHeap(const D3D12Texture* texture, const D3D12TextureView* textureView, bool readOnly);
+        void createDepthStencilHeap(const D3D12Texture* texture, const D3D12TextureView* textureView, bool readOnly, bool stencilReadOnly);
         void releaseTargetHeap();
     };
 
@@ -196,6 +196,11 @@ namespace plume {
         bool descriptorHeapsSet = false;
         D3D12_PRIMITIVE_TOPOLOGY activeTopology = D3D_PRIMITIVE_TOPOLOGY_UNDEFINED;
         uint32_t activeStencilRef = 0;
+        bool dynamicStencilRefSet = false;
+        uint32_t dynamicStencilRef = 0;
+        float blendConstants[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
+        bool blendConstantsSet = false;
+        float activeBlendConstants[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
         bool activeSamplePositions = false;
         HRESULT creationResult = E_FAIL;
 
@@ -227,6 +232,8 @@ namespace plume {
         void setScissors(const RenderRect *scissorRects, uint32_t count) override;
         void setFramebuffer(const RenderFramebuffer *framebuffer) override;
         void setDepthBias(float depthBias, float depthBiasClamp, float slopeScaledDepthBias) override;
+        void setStencilReference(uint32_t reference) override;
+        void setBlendConstants(const float *rgba) override;
         void clearColor(uint32_t attachmentIndex, RenderColor colorValue, const RenderRect *clearRects, uint32_t clearRectsCount) override;
         void clearDepthStencil(bool clearDepth, bool clearStencil, float depthValue, uint32_t stencilValue, const RenderRect *clearRects, uint32_t clearRectsCount) override;
         void copyBufferRegion(RenderBufferReference dstBuffer, RenderBufferReference srcBuffer, uint64_t size) override;
@@ -244,6 +251,7 @@ namespace plume {
         void notifyDescriptorHeapWasChangedExternally();
         void checkTopology();
         void checkStencilRef();
+        void checkBlendConstants();
         void checkFramebufferSamplePositions();
         void setSamplePositions(const RenderTexture *texture);
         void resetSamplePositions();
@@ -341,6 +349,7 @@ namespace plume {
         uint32_t mipSlice = 0;
         uint32_t arraySize = 0;
         uint32_t arrayIndex = 0;
+        uint32_t planeSlice = 0;
         uint32_t shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
 
         D3D12TextureView(const D3D12Texture *texture, const RenderTextureViewDesc &desc);
@@ -422,6 +431,8 @@ namespace plume {
         std::vector<RenderInputSlot> inputSlots;
         D3D12_PRIMITIVE_TOPOLOGY topology = D3D_PRIMITIVE_TOPOLOGY_UNDEFINED;
         uint32_t stencilRef = 0;
+        bool dynamicStencilRef = false;
+        bool dynamicBlendConstants = false;
 
         D3D12GraphicsPipeline(D3D12Device *device, const RenderGraphicsPipelineDesc &desc);
         ~D3D12GraphicsPipeline() override;

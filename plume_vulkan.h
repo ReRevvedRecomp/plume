@@ -10,6 +10,7 @@
 #include "plume_render_interface.h"
 
 #include <atomic>
+#include <map>
 #include <mutex>
 #include <set>
 #include <unordered_map>
@@ -66,6 +67,8 @@ namespace plume {
         std::unique_ptr<RenderBufferFormattedView> createBufferFormattedView(RenderFormat format) override;
         void setName(const std::string &name) override;
         uint64_t getDeviceAddress() const override;
+        bool flushMappedRange(uint64_t offset, uint64_t size) override;
+        bool invalidateMappedRange(uint64_t offset, uint64_t size) override;
     };
 
     struct VulkanBufferFormattedView : RenderBufferFormattedView {
@@ -94,7 +97,7 @@ namespace plume {
         VulkanTexture(VulkanDevice *device, VulkanPool *pool, const RenderTextureDesc &desc);
         VulkanTexture(VulkanDevice *device, VkImage image);
         ~VulkanTexture() override;
-        void createImageView(VkFormat format);
+        VkResult createImageView(VkFormat format);
         std::unique_ptr<RenderTextureView> createTextureView(const RenderTextureViewDesc &desc) const override;
         void setName(const std::string &name) override;
         void fillSubresourceRange();
@@ -126,6 +129,7 @@ namespace plume {
         VulkanDevice *device = nullptr;
 
         VulkanDescriptorSetLayout(VulkanDevice *device, const RenderDescriptorSetDesc &descriptorSetDesc);
+        VulkanDescriptorSetLayout(VulkanDevice *device, const std::vector<VkDescriptorSetLayoutBinding> &bindings);
         ~VulkanDescriptorSetLayout();
     };
 
@@ -134,6 +138,16 @@ namespace plume {
         std::vector<VkPushConstantRange> pushConstantRanges;
         std::vector<VulkanDescriptorSetLayout *> descriptorSetLayouts;
         VulkanDevice *device = nullptr;
+
+        // One descriptor set holds all dynamic root buffer bindings.
+        struct RootDescriptor {
+            uint32_t binding = 0;
+            RenderRootDescriptorType type = RenderRootDescriptorType::UNKNOWN;
+            uint32_t dynamicIndex = 0; // Vulkan consumes offsets in binding order.
+        };
+
+        std::vector<RootDescriptor> rootDescriptors; // Indexed by rootDescriptorIndex.
+        uint32_t rootSetIndex = 0;
 
         VulkanPipelineLayout(VulkanDevice *device, const RenderPipelineLayoutDesc &desc);
         ~VulkanPipelineLayout() override;
@@ -186,6 +200,10 @@ namespace plume {
     struct VulkanGraphicsPipeline : VulkanPipeline {
         VkPipeline vk = VK_NULL_HANDLE;
         VkRenderPass renderPass = VK_NULL_HANDLE;
+        bool dynamicStencilReference = false;
+        bool dynamicBlendConstants = false;
+        uint32_t stencilReference = 0;
+        uint32_t viewportCount = 0; // Dynamic viewport and scissor count.
 
         VulkanGraphicsPipeline(VulkanDevice *device, const RenderGraphicsPipelineDesc &desc);
         ~VulkanGraphicsPipeline() override;
@@ -250,6 +268,12 @@ namespace plume {
         RenderPresentResult presentChecked(uint32_t textureIndex, RenderCommandSemaphore **waitSemaphores, uint32_t waitSemaphoreCount) override;
         RenderWaitResult wait(uint64_t timeoutNs) override;
         bool resize() override;
+        RenderResizeResult resizeChecked();
+        RenderResizeResult resizeInternal(bool legacy);
+        bool resizeAttempted = false; // True once resizeInternal reaches swap chain creation.
+        uint32_t attemptedWidth = 0;
+        uint32_t attemptedHeight = 0;
+        bool isValid() const;
         bool needsResize() const override;
         void setVsyncEnabled(bool vsyncEnabled) override;
         bool isVsyncEnabled() const override;
@@ -305,6 +329,46 @@ namespace plume {
         const VulkanPipelineLayout *activeGraphicsPipelineLayout = nullptr;
         const VulkanPipelineLayout *activeRaytracingPipelineLayout = nullptr;
         VkRenderPass activeRenderPass = VK_NULL_HANDLE;
+        const VulkanGraphicsPipeline *activeGraphicsPipeline = nullptr;
+        bool dynamicStencilReferenceSet = false;
+        uint32_t dynamicStencilReference = 0;
+        float blendConstants[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
+        bool appliedStencilReferenceValid = false;
+        uint32_t appliedStencilReference = 0;
+        VkResult recordingResult = VK_SUCCESS; // A recording error suppresses later commands and prevents submission.
+        std::vector<VkViewport> viewports; // Repeat the last entry up to the pipeline count.
+        std::vector<VkRect2D> scissors;
+        uint32_t appliedViewportCount = 0;
+        uint32_t appliedScissorCount = 0;
+
+        struct RootBinding {
+            const VulkanBuffer *buffer = nullptr;
+            uint64_t offset = 0;
+        };
+
+        std::vector<RootBinding> rootBindings;
+        bool rootSetDirty = false;
+        bool rootOffsetsDirty = false;
+        VkDescriptorSet rootSet = VK_NULL_HANDLE;
+        std::vector<VkDescriptorPool> rootPools; // begin() resets these pools and invalidates their sets.
+        uint32_t rootPoolIndex = 0;
+        std::map<std::pair<const VulkanPipelineLayout *, std::vector<VkBuffer>>, VkDescriptorSet> rootSets;
+
+        // Undo tracked barrier changes if the queue rejects this recording.
+        struct TextureUndo {
+            VulkanTexture *texture = nullptr;
+            RenderTextureLayout layout = RenderTextureLayout::UNKNOWN;
+            RenderBarrierStages stages = RenderBarrierStage::NONE;
+        };
+
+        struct BufferUndo {
+            VulkanBuffer *buffer = nullptr;
+            RenderBarrierStages stages = RenderBarrierStage::NONE;
+        };
+
+        uint64_t rootSetsCreated = 0; // Lifetime total across recordings.
+        std::vector<TextureUndo> textureUndo;
+        std::vector<BufferUndo> bufferUndo;
 
         VulkanCommandList(VulkanCommandQueue *queue);
         ~VulkanCommandList() override;
@@ -332,6 +396,8 @@ namespace plume {
         void setScissors(const RenderRect *scissorRects, uint32_t count) override;
         void setFramebuffer(const RenderFramebuffer *framebuffer) override;
         void setDepthBias(float depthBias, float depthBiasClamp, float slopeScaledDepthBias) override;
+        void setStencilReference(uint32_t reference) override;
+        void setBlendConstants(const float *rgba) override;
         void clearColor(uint32_t attachmentIndex, RenderColor colorValue, const RenderRect *clearRects, uint32_t clearRectsCount) override;
         void clearDepthStencil(bool clearDepth, bool clearStencil, float depthValue, uint32_t stencilValue, const RenderRect *clearRects, uint32_t clearRectsCount) override;
         void copyBufferRegion(RenderBufferReference dstBuffer, RenderBufferReference srcBuffer, uint64_t size) override;
@@ -348,6 +414,12 @@ namespace plume {
         void checkActiveRenderPass();
         void endActiveRenderPass();
         void setDescriptorSet(VkPipelineBindPoint bindPoint, const VulkanPipelineLayout *pipelineLayout, const RenderDescriptorSet *descriptorSet, uint32_t setIndex);
+        void applyViewports();
+        void applyScissors();
+        bool flushRootDescriptors();
+        VkResult acquireRootSet(const VulkanPipelineLayout *pipelineLayout, VkDescriptorSet &set);
+        void fail(VkResult result, const char *reason);
+        void undoBarrierTracking();
     };
 
     struct VulkanCommandFence : RenderCommandFence {
@@ -423,7 +495,10 @@ namespace plume {
         std::unique_ptr<RenderBuffer> nullBuffer;
         bool loadStoreOpNoneSupported = false;
         bool nullDescriptorSupported = false;
+        VkFormat depth24Stencil8Format = VK_FORMAT_D32_SFLOAT_S8_UINT; // Fallback for devices without D24_UNORM_S8_UINT.
+        std::atomic<bool> deviceLost{ false }; // Latched on VK_ERROR_DEVICE_LOST.
 
+        VkFormat toVkFormat(RenderFormat format) const;
         VulkanDevice(VulkanInterface *renderInterface, const std::string &preferredDeviceName);
         ~VulkanDevice() override;
         std::unique_ptr<RenderDescriptorSet> createDescriptorSet(const RenderDescriptorSetDesc &desc) override;
@@ -450,20 +525,30 @@ namespace plume {
         RenderSampleCounts getSampleCountsSupported(RenderFormat format) const override;
         void release();
         bool isValid() const;
+        void noteResult(VkResult result);
+        VkResult getDeviceLostReason();
         bool beginCapture() override;
         bool endCapture() override;
     };
 
+    // The no-options overload uses the build default for validation.
+    struct VulkanInterfaceOptions {
+        // Require VK_LAYER_KHRONOS_validation in any build. Creation fails if the layer is unavailable.
+        bool validationLayer = false;
+    };
+
     struct VulkanInterface : RenderInterface {
+        bool validationLayerEnabled = false;
+        std::string refusal; // Reason for rejecting a requested option.
         VkInstance instance = VK_NULL_HANDLE;
         VkApplicationInfo appInfo = {};
         RenderInterfaceCapabilities capabilities;
         std::vector<std::string> deviceNames;
 
 #   if defined(PLUME_SDL2_VULKAN_ENABLED)
-        VulkanInterface(RenderWindow sdlWindow);
+        VulkanInterface(RenderWindow sdlWindow, const VulkanInterfaceOptions *options = nullptr);
 #   else
-        VulkanInterface();
+        VulkanInterface(const VulkanInterfaceOptions *options = nullptr);
 #   endif
 
         ~VulkanInterface() override;
@@ -472,4 +557,12 @@ namespace plume {
         const std::vector<std::string> &getDeviceNames() const override;
         bool isValid() const;
     };
+
+    // Returns null on failure. If the requested validation layer is unavailable, refusal receives the reason
+    // when supplied. SDL2 builds take the window first.
+#   if defined(PLUME_SDL2_VULKAN_ENABLED)
+    std::unique_ptr<RenderInterface> CreateVulkanInterface(RenderWindow sdlWindow, const VulkanInterfaceOptions &options, std::string *refusal = nullptr);
+#   else
+    std::unique_ptr<RenderInterface> CreateVulkanInterface(const VulkanInterfaceOptions &options, std::string *refusal = nullptr);
+#   endif
 };

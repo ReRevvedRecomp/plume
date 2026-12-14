@@ -364,6 +364,7 @@ namespace plume {
             case RenderFormat::D32_FLOAT:
                 return MTL::PixelFormatDepth32Float;
             case RenderFormat::D32_FLOAT_S8_UINT:
+            case RenderFormat::D24_UNORM_S8_UINT: // Apple silicon lacks native 24-bit depth. Keep depth24Stencil8 false.
                 return MTL::PixelFormatDepth32Float_Stencil8;
             case RenderFormat::R32_FLOAT:
                 return MTL::PixelFormatR32Float;
@@ -1613,6 +1614,7 @@ namespace plume {
         state.renderPipelineState = device->mtl->newRenderPipelineState(descriptor, &error);
         state.primitiveType = mapPrimitiveType(desc.primitiveTopology);
         state.stencilReference = desc.stencilEnabled ? desc.stencilReference : 0;
+        state.dynamicStencilReferenceEnabled = desc.dynamicStencilReferenceEnabled;
 
         if (desc.dynamicDepthBiasEnabled) {
             state.dynamicDepthBiasEnabled = true;
@@ -2296,6 +2298,7 @@ namespace plume {
 
         MetalAutoreleasePool releasePool;
         startedEncoding = false;
+        dynamicStencilReferenceSet = false;
         mtl = queue->mtl->commandBufferWithUnretainedReferences();
         mtl->retain();
         mtl->setLabel(MTLSTR("RT64 Command List"));
@@ -2790,6 +2793,12 @@ namespace plume {
         dynamicDepthBias.depthBiasClamp = depthBiasClamp;
         dynamicDepthBias.slopeScaledDepthBias = slopeScaledDepthBias;
         dirtyGraphicsState.depthBias = 1;
+    }
+
+    void MetalCommandList::setStencilReference(uint32_t reference) {
+        dynamicStencilReference = reference;
+        dynamicStencilReferenceSet = true;
+        dirtyGraphicsState.depthStencil = 1;
     }
 
     void MetalCommandList::setCommonClearState() const {
@@ -3444,9 +3453,10 @@ namespace plume {
                     activeRenderEncoder->setDepthStencilState(activeRenderState->depthStencilState);
                     stateCache.lastDepthStencilState = activeRenderState->depthStencilState;
                 }
-                if (activeRenderState->stencilReference != stateCache.lastStencilReference) {
-                    activeRenderEncoder->setStencilReferenceValue(activeRenderState->stencilReference);
-                    stateCache.lastStencilReference = activeRenderState->stencilReference;
+                const uint32_t wantedStencilReference = (activeRenderState->dynamicStencilReferenceEnabled && dynamicStencilReferenceSet) ? dynamicStencilReference : activeRenderState->stencilReference;
+                if (wantedStencilReference != stateCache.lastStencilReference) {
+                    activeRenderEncoder->setStencilReferenceValue(wantedStencilReference);
+                    stateCache.lastStencilReference = wantedStencilReference;
                 }
             }
             dirtyGraphicsState.depthStencil = 0;
@@ -3921,6 +3931,7 @@ namespace plume {
         capabilities.presentWait = true;
         capabilities.preferHDR = description.dedicatedVideoMemory > (512 * 1024 * 1024);
         capabilities.dynamicDepthBias = true;
+        capabilities.dynamicStencilReference = true;
         capabilities.uma = mtl->hasUnifiedMemory();
         capabilities.gpuUploadHeap = capabilities.uma;
         capabilities.queryPools = timestampCounterSet != nullptr;
